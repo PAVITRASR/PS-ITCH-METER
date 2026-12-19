@@ -1,46 +1,72 @@
 import { NextRequest, NextResponse } from "next/server";
+import { callGroqJson } from "@/lib/evidence/groqClient";
+import {
+  mapUpstreamErrorToHttp,
+  validateBusinessIdeasBody,
+} from "@/lib/apiValidation";
+import { enforceRateLimit } from "@/lib/rateLimit";
 
-const GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
-const GROQ_MODEL = "openai/gpt-oss-120b";
+type IdeaItem = { title: string; description: string };
 
 export async function POST(req: NextRequest) {
   try {
-    const { statement, gap_explanation, existing_solutions, affected_users } = await req.json();
+    const body = await req.json().catch(() => null);
+    const validated = validateBusinessIdeasBody(body);
 
-    const prompt = `Given this problem statement and its grounded analysis, brainstorm 3 possible business model directions.
+    if (!validated.ok) {
+      return NextResponse.json({ error: validated.error }, { status: 400 });
+    }
 
-Problem statement: "${statement}"
-Gap: ${gap_explanation}
-Existing solutions: ${existing_solutions}
-Affected users: ${affected_users}
+    const rateDecision = await enforceRateLimit(req, "business-ideas");
+    if (!rateDecision.allowed) {
+      return NextResponse.json(
+        { error: rateDecision.error },
+        { status: rateDecision.status, headers: rateDecision.headers }
+      );
+    }
+
+    const {
+      statement,
+      gap_explanation: gapExplanation,
+      existing_solutions: existingSolutions,
+      affected_users: affectedUsers,
+      demand_validated: demandValidated,
+    } = validated;
+
+    const prompt = `Given this problem statement and its evidence summary, brainstorm 3 possible business model directions.
+
+Problem statement: ${JSON.stringify(statement)}
+Demand validated by user-experience evidence: ${demandValidated ? "yes" : "no (unverified)"}
+Gap: ${gapExplanation || "insufficient evidence"}
+Existing solutions: ${existingSolutions || "unknown"}
+Affected users: ${affectedUsers || "insufficient evidence"}
 
 This is explicitly a speculative brainstorm, not a factual claim — you may propose plausible business models based on general knowledge of business models, clearly distinct from each other (e.g. different pricing models, different customer segments, different scopes). Keep each to 2-3 sentences.
 
 Respond with ONLY a JSON object: {"ideas": [{"title": "...", "description": "..."}, ...]} with exactly 3 ideas.`;
 
-    const resp = await fetch(GROQ_URL, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({
-        model: GROQ_MODEL,
-        messages: [{ role: "user", content: prompt }],
-        temperature: 0.6,
-        response_format: { type: "json_object" },
-      }),
+    const parsed = await callGroqJson<{ ideas?: IdeaItem[] }>(prompt, {
+      temperature: 0.6,
+      maxTokens: 1200,
     });
 
-    const data = await resp.json();
-    const parsed = JSON.parse(data.choices[0].message.content);
+    const ideas = Array.isArray(parsed.ideas)
+      ? parsed.ideas.filter(
+          (i): i is IdeaItem =>
+            Boolean(i && typeof i.title === "string" && typeof i.description === "string")
+        )
+      : [];
 
-    return NextResponse.json({ ideas: parsed.ideas ?? [] });
-  } catch (err) {
-    console.error(err);
     return NextResponse.json(
-      { error: "Could not generate ideas. Please try again." },
-      { status: 500 }
+      { ideas, demand_validated: demandValidated },
+      { headers: rateDecision.headers }
     );
+  } catch (err) {
+    console.error("Business ideas route failed:", err instanceof Error ? err.message : err);
+    const mapped = mapUpstreamErrorToHttp(
+      err,
+      "Could not generate ideas. Please try again."
+    );
+    return NextResponse.json({ error: mapped.message }, { status: mapped.status });
   }
 }

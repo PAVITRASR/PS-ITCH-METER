@@ -13,36 +13,231 @@ Anti-hallucination design:
 - Every output problem statement carries source_post_ids back to raw_posts
 """
 
-import os
+import hashlib
 import json
+import math
+import re
+import sys
+import time
 import requests
 from datetime import datetime, timedelta, timezone
 
+try:
+    from env_config import load_required_env
+except ImportError:
+    from scripts.env_config import load_required_env
+
 # ---- CONFIG ----
-SUPABASE_URL = os.environ["SUPABASE_URL"]
-SUPABASE_ANON_KEY = os.environ["SUPABASE_ANON_KEY"]
-GROQ_API_KEY = os.environ["GROQ_API_KEY"]
+REQUIRED_ENV = ("SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "GROQ_API_KEY")
 
 DOMAIN = "fintech"
 GROQ_MODEL = "openai/gpt-oss-120b"
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 
+SUPABASE_GET_TIMEOUT = (10, 30)
+SUPABASE_GET_MAX_RETRIES = 2
+SUPABASE_GET_BACKOFF_SECONDS = 1.0
+RAW_POSTS_SELECT_FIELDS = "id,title,url,points,num_comments,created_at_source"
 
-def fetch_raw_posts(domain, limit=60):
-    """Pull raw posts for a domain from Supabase, most-discussed first."""
-    url = f"{SUPABASE_URL}/rest/v1/raw_posts"
+GROQ_MAX_RETRIES = 2
+GROQ_MAX_WAIT_SECONDS = 75.0
+GROQ_WAIT_BUFFER_SECONDS = 1.0
+GROQ_FALLBACK_BACKOFF_SECONDS = 5.0
+GROQ_PACING_TOKEN_BUFFER = 1000
+GROQ_PACING_FALLBACK_SECONDS = 15.0
+
+
+def get_config():
+    """Load and validate required environment variables."""
+    return load_required_env(REQUIRED_ENV)
+
+
+_UUID_PATTERN = re.compile(
+    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
+    re.IGNORECASE,
+)
+
+
+def normalize_source_post_ids(source_post_ids):
+    """Trim, lowercase canonical UUIDs, deduplicate, and sort in UTF-8/C codepoint order."""
+    normalized = set()
+    for pid in source_post_ids or []:
+        if pid is None:
+            continue
+        val = str(pid).strip()
+        if not val:
+            continue
+        if _UUID_PATTERN.match(val):
+            val = val.lower()
+        normalized.add(val)
+    return sorted(normalized)
+
+
+def compute_cluster_fingerprint(domain, source_post_ids, require_non_empty=False):
+    """
+    Compute deterministic SHA-256 cluster fingerprint:
+      SHA256(lower(trim(domain)) + ":" + ",".join(sorted(unique(non-empty source_post_ids))))
+    Matches SQL `encode(sha256(convert_to(..., 'UTF8')), 'hex')` byte-for-byte.
+    When require_non_empty=True (new cluster creation), rejects NULL or empty source_post_ids.
+    """
+    norm_domain = (domain or "").strip().lower()
+    unique_ids = normalize_source_post_ids(source_post_ids)
+    if require_non_empty and not unique_ids:
+        raise ValueError(
+            "source_post_ids must contain at least one non-empty post ID when creating a problem statement."
+        )
+    canonical = f"{norm_domain}:{','.join(unique_ids)}"
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _supabase_get_page(
+    url,
+    headers,
+    params,
+    *,
+    operation,
+    domain,
+    page,
+    offset,
+    timeout=SUPABASE_GET_TIMEOUT,
+    max_retries=SUPABASE_GET_MAX_RETRIES,
+    backoff_seconds=SUPABASE_GET_BACKOFF_SECONDS,
+):
+    """Execute one read-only Supabase GET page request with bounded timeout retries."""
+    max_attempts = max(1, 1 + max_retries)
+    for attempt in range(1, max_attempts + 1):
+        print(
+            f"Supabase GET {operation} (domain={domain}, page={page + 1}, "
+            f"offset={offset}, attempt={attempt}/{max_attempts})..."
+        )
+        try:
+            resp = requests.get(url, headers=headers, params=params, timeout=timeout)
+            resp.raise_for_status()
+            return resp.json()
+        except requests.Timeout:
+            if attempt >= max_attempts:
+                raise
+            delay = backoff_seconds * attempt
+            print(
+                f"  Supabase GET {operation} timed out on page={page + 1}, "
+                f"offset={offset} (attempt {attempt}/{max_attempts}); "
+                f"retrying in {delay:.1f}s..."
+            )
+            if delay > 0:
+                time.sleep(delay)
+
+
+def fetch_existing_clusters(domain, config=None, page_size=200, max_pages=50):
+    """
+    Fetch existing problem_statements for a domain to identify already-clustered
+    raw_post IDs and existing cluster fingerprints.
+    """
+    cfg = config or get_config()
+    supabase_url = cfg["SUPABASE_URL"].rstrip("/")
+    service_role_key = cfg["SUPABASE_SERVICE_ROLE_KEY"]
+    url = f"{supabase_url}/rest/v1/problem_statements"
     headers = {
-        "apikey": SUPABASE_ANON_KEY,
-        "Authorization": f"Bearer {SUPABASE_ANON_KEY}",
+        "apikey": service_role_key,
+        "Authorization": f"Bearer {service_role_key}",
     }
-    params = {
-        "domain": f"eq.{domain}",
-        "order": "points.desc",
-        "limit": str(limit),
+
+    existing_fingerprints = set()
+    clustered_post_ids = set()
+
+    for page in range(max_pages):
+        offset = page * page_size
+        params = {
+            "select": "id,domain,source_post_ids,cluster_fingerprint",
+            "domain": f"eq.{domain}",
+            "order": "created_at.asc,id.asc",
+            "limit": str(page_size),
+            "offset": str(offset),
+        }
+        batch = _supabase_get_page(
+            url,
+            headers,
+            params,
+            operation="existing_clusters",
+            domain=domain,
+            page=page,
+            offset=offset,
+        )
+        if not isinstance(batch, list):
+            raise RuntimeError("Unexpected response shape when fetching problem_statements")
+        if not batch:
+            break
+
+        for row in batch:
+            src_ids = [
+                str(pid).strip()
+                for pid in (row.get("source_post_ids") or [])
+                if pid is not None and str(pid).strip()
+            ]
+            clustered_post_ids.update(src_ids)
+            fp = row.get("cluster_fingerprint") or compute_cluster_fingerprint(
+                row.get("domain") or domain, src_ids
+            )
+            existing_fingerprints.add(fp)
+
+        if len(batch) < page_size:
+            break
+
+    return existing_fingerprints, clustered_post_ids
+
+
+def fetch_raw_posts(domain, limit=None, page_size=100, max_pages=50, config=None):
+    """
+    Pull raw posts for a domain from Supabase with bounded pagination,
+    ordered deterministically (most-discussed first, then id).
+    """
+    cfg = config or get_config()
+    supabase_url = cfg["SUPABASE_URL"].rstrip("/")
+    service_role_key = cfg["SUPABASE_SERVICE_ROLE_KEY"]
+    url = f"{supabase_url}/rest/v1/raw_posts"
+    headers = {
+        "apikey": service_role_key,
+        "Authorization": f"Bearer {service_role_key}",
     }
-    resp = requests.get(url, headers=headers, params=params, timeout=15)
-    resp.raise_for_status()
-    return resp.json()
+
+    all_posts = []
+    remaining = limit
+
+    for page in range(max_pages):
+        current_limit = page_size if remaining is None else min(page_size, remaining)
+        if current_limit <= 0:
+            break
+
+        offset = page * page_size
+        params = {
+            "select": RAW_POSTS_SELECT_FIELDS,
+            "domain": f"eq.{domain}",
+            "order": "points.desc,id.asc",
+            "limit": str(current_limit),
+            "offset": str(offset),
+        }
+        batch = _supabase_get_page(
+            url,
+            headers,
+            params,
+            operation="raw_posts",
+            domain=domain,
+            page=page,
+            offset=offset,
+        )
+        if not isinstance(batch, list):
+            raise RuntimeError("Unexpected response shape when fetching raw_posts")
+        if not batch:
+            break
+
+        all_posts.extend(batch)
+        if remaining is not None:
+            remaining -= len(batch)
+            if remaining <= 0:
+                break
+        if len(batch) < current_limit:
+            break
+
+    return all_posts
 
 
 def build_prompt(posts):
@@ -78,10 +273,231 @@ For each cluster you find, output a JSON object with these exact fields:
 Respond with ONLY a JSON object of the form {{"clusters": [ ... ]}}, where each element of the "clusters" array is an object with the fields described above. No other text, no markdown fences."""
 
 
-def call_groq(prompt):
-    """Send prompt to Groq (gpt-oss-120b) and return parsed JSON array."""
+_DURATION_TOKEN_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|h|m|s)", re.IGNORECASE)
+_TRY_AGAIN_RE = re.compile(
+    r"try again in\s+((?:\d+(?:\.\d+)?\s*(?:ms|h|m|s)\s*)+)",
+    re.IGNORECASE,
+)
+_LIMIT_REQ_RE = re.compile(
+    r"limit\s+(\d+)\s*,\s*used\s+\d+\s*,\s*requested\s+(\d+)",
+    re.IGNORECASE,
+)
+
+
+def _get_header_ci(headers, name):
+    """Case-insensitive header lookup supporting both Requests headers and plain dicts."""
+    if not headers:
+        return None
+    target = name.lower()
+    for key, value in headers.items():
+        if str(key).lower() == target:
+            return value
+    return None
+
+
+def _parse_optional_int(value):
+    """Parse an integer header value safely, returning None when invalid."""
+    if value is None:
+        return None
+    try:
+        parsed = int(str(value).strip())
+        return parsed
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_groq_duration_seconds(value):
+    """
+    Parse Groq duration headers/strings into seconds.
+    Supports numeric seconds ('12', '7.5') and compound units ('7.66s', '500ms', '2m59.56s', '1h2m').
+    Returns None for invalid, negative, or non-finite values.
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+
+    try:
+        numeric = float(text)
+        if math.isfinite(numeric) and numeric >= 0:
+            return numeric
+        return None
+    except ValueError:
+        pass
+
+    matches = list(_DURATION_TOKEN_RE.finditer(text))
+    if not matches:
+        return None
+    if _DURATION_TOKEN_RE.sub("", text).strip():
+        return None
+
+    total_seconds = 0.0
+    for m in matches:
+        amount = float(m.group(1))
+        unit = m.group(2).lower()
+        if unit == "ms":
+            total_seconds += amount / 1000.0
+        elif unit == "s":
+            total_seconds += amount
+        elif unit == "m":
+            total_seconds += amount * 60.0
+        elif unit == "h":
+            total_seconds += amount * 3600.0
+
+    return total_seconds if math.isfinite(total_seconds) and total_seconds >= 0 else None
+
+
+def _extract_groq_telemetry(headers, data=None):
+    """
+    Extract usage metrics and Groq rate-limit headers from an API response.
+    Groq header semantics:
+      - x-ratelimit-*-requests: daily request quota (RPD)
+      - x-ratelimit-*-tokens: per-minute token quota (TPM)
+    """
+    usage_raw = data.get("usage") if isinstance(data, dict) else None
+    usage = usage_raw if isinstance(usage_raw, dict) else {}
+
+    prompt_tokens = _parse_optional_int(usage.get("prompt_tokens"))
+    completion_tokens = _parse_optional_int(usage.get("completion_tokens"))
+    total_tokens = _parse_optional_int(usage.get("total_tokens"))
+    if total_tokens is None and prompt_tokens is not None and completion_tokens is not None:
+        total_tokens = prompt_tokens + completion_tokens
+
+    return {
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+        },
+        "rate_limit": {
+            "limit_requests": _parse_optional_int(_get_header_ci(headers, "x-ratelimit-limit-requests")),
+            "remaining_requests": _parse_optional_int(_get_header_ci(headers, "x-ratelimit-remaining-requests")),
+            "reset_requests_seconds": _parse_groq_duration_seconds(
+                _get_header_ci(headers, "x-ratelimit-reset-requests")
+            ),
+            "limit_tokens": _parse_optional_int(_get_header_ci(headers, "x-ratelimit-limit-tokens")),
+            "remaining_tokens": _parse_optional_int(_get_header_ci(headers, "x-ratelimit-remaining-tokens")),
+            "reset_tokens_seconds": _parse_groq_duration_seconds(
+                _get_header_ci(headers, "x-ratelimit-reset-tokens")
+            ),
+        },
+    }
+
+
+def _classify_groq_429(resp):
+    """
+    Inspect Groq HTTP 429 headers and JSON error body to classify the rate limit as
+    TPM, RPM, RPD, TPD, or unknown, without fabricating TPM from unsupported responses.
+    """
+    headers = getattr(resp, "headers", None) or {}
+    retry_after_s = _parse_groq_duration_seconds(_get_header_ci(headers, "retry-after"))
+    rem_req = _parse_optional_int(_get_header_ci(headers, "x-ratelimit-remaining-requests"))
+    rem_tok = _parse_optional_int(_get_header_ci(headers, "x-ratelimit-remaining-tokens"))
+    reset_req_s = _parse_groq_duration_seconds(_get_header_ci(headers, "x-ratelimit-reset-requests"))
+    reset_tok_s = _parse_groq_duration_seconds(_get_header_ci(headers, "x-ratelimit-reset-tokens"))
+
+    error_code = None
+    error_message = ""
+    try:
+        payload = resp.json()
+    except ValueError:
+        payload = None
+
+    if isinstance(payload, dict):
+        err_obj = payload.get("error")
+        if isinstance(err_obj, dict):
+            if err_obj.get("code") is not None:
+                error_code = str(err_obj.get("code")).strip()
+            if err_obj.get("message") is not None:
+                error_message = str(err_obj.get("message")).strip()
+
+    msg_lower = error_message.lower()
+    if (
+        "requests per day" in msg_lower
+        or "(rpd)" in msg_lower
+        or re.search(r"\brpd\b", msg_lower)
+    ):
+        limit_type = "RPD"
+    elif (
+        "tokens per day" in msg_lower
+        or "(tpd)" in msg_lower
+        or re.search(r"\btpd\b", msg_lower)
+    ):
+        limit_type = "TPD"
+    elif (
+        "requests per minute" in msg_lower
+        or "(rpm)" in msg_lower
+        or re.search(r"\brpm\b", msg_lower)
+    ):
+        limit_type = "RPM"
+    elif (
+        "tokens per minute" in msg_lower
+        or "(tpm)" in msg_lower
+        or re.search(r"\btpm\b", msg_lower)
+    ):
+        limit_type = "TPM"
+    elif rem_req == 0:
+        limit_type = "RPD"
+    elif rem_tok == 0:
+        limit_type = "TPM"
+    else:
+        limit_type = "unknown"
+
+    oversize_request = False
+    limit_match = _LIMIT_REQ_RE.search(error_message)
+    if limit_match:
+        limit_val = int(limit_match.group(1))
+        requested_val = int(limit_match.group(2))
+        if requested_val > limit_val:
+            oversize_request = True
+
+    msg_wait_s = None
+    try_again_match = _TRY_AGAIN_RE.search(error_message)
+    if try_again_match:
+        msg_wait_s = _parse_groq_duration_seconds(try_again_match.group(1))
+
+    if retry_after_s is not None:
+        raw_wait_s = retry_after_s
+        wait_source = "retry-after"
+    elif limit_type == "TPM" and reset_tok_s is not None:
+        raw_wait_s = reset_tok_s
+        wait_source = "x-ratelimit-reset-tokens"
+    elif limit_type == "TPM" and msg_wait_s is not None:
+        raw_wait_s = msg_wait_s
+        wait_source = "error.message"
+    else:
+        # Note: x-ratelimit-reset-requests is RPD reset, never RPM reset.
+        raw_wait_s = None
+        wait_source = "fallback"
+
+    return {
+        "limit_type": limit_type,
+        "error_code": error_code,
+        "oversize_request": oversize_request,
+        "raw_wait_seconds": raw_wait_s,
+        "wait_source": wait_source,
+        "remaining_requests": rem_req,
+        "remaining_tokens": rem_tok,
+        "reset_requests_seconds": reset_req_s,
+        "reset_tokens_seconds": reset_tok_s,
+    }
+
+
+def call_groq_with_telemetry(
+    prompt,
+    config=None,
+    max_retries=GROQ_MAX_RETRIES,
+    max_wait_seconds=GROQ_MAX_WAIT_SECONDS,
+):
+    """
+    Send prompt to Groq (gpt-oss-120b) with rate-limit inspection and bounded retries
+    strictly for transient per-minute (TPM/RPM) 429 responses.
+    Returns (clusters, telemetry).
+    """
+    cfg = config or get_config()
     headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Authorization": f"Bearer {cfg['GROQ_API_KEY']}",
         "Content-Type": "application/json",
     }
     body = {
@@ -91,26 +507,100 @@ def call_groq(prompt):
         "max_tokens": 4096,
         "response_format": {"type": "json_object"},
     }
-    resp = requests.post(GROQ_URL, headers=headers, json=body, timeout=60)
-    resp.raise_for_status()
-    data = resp.json()
 
-    text = data["choices"][0]["message"]["content"]
-    text = text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+    max_attempts = max(1, 1 + max_retries)
+    for attempt in range(1, max_attempts + 1):
+        resp = requests.post(GROQ_URL, headers=headers, json=body, timeout=60)
+        if resp.status_code == 429:
+            info = _classify_groq_429(resp)
+            limit_type = info["limit_type"]
+            raw_wait = info["raw_wait_seconds"]
 
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
-        print("  ! Raw model output that failed to parse:")
-        print(text[:1000])
-        raise
+            if limit_type in ("RPD", "TPD"):
+                reset_s = (
+                    info["reset_requests_seconds"]
+                    if limit_type == "RPD" and info["reset_requests_seconds"] is not None
+                    else raw_wait
+                )
+                reset_hint = f"{reset_s:.1f}s" if reset_s is not None else "unknown"
+                raise RuntimeError(
+                    f"Groq API daily rate limit exhausted ({limit_type}; "
+                    f"remaining_rpd_requests={info['remaining_requests']}, "
+                    f"remaining_tpm_tokens={info['remaining_tokens']}, "
+                    f"reset={reset_hint})."
+                )
 
-    # json_object mode requires a top-level object, so we ask for {"clusters": [...]}
-    if isinstance(parsed, dict) and "clusters" in parsed:
-        return parsed["clusters"]
-    if isinstance(parsed, list):
-        return parsed
-    return []
+            if limit_type == "unknown":
+                raise RuntimeError(
+                    f"Groq API rate limit exceeded with unknown cause "
+                    f"(code={info['error_code']}, retry_after={raw_wait}); "
+                    f"failing safely without retry."
+                )
+
+            if info["oversize_request"]:
+                raise RuntimeError(
+                    f"Groq API request permanently exceeds {limit_type} limit for "
+                    f"model {GROQ_MODEL}; waiting will not resolve this batch."
+                )
+
+            if raw_wait is not None and raw_wait > max_wait_seconds:
+                raise RuntimeError(
+                    f"Groq API {limit_type} wait ({raw_wait:.1f}s via {info['wait_source']}) "
+                    f"exceeds max allowed wait ({max_wait_seconds:.1f}s)."
+                )
+
+            if attempt >= max_attempts:
+                raise RuntimeError(
+                    f"Groq API {limit_type} rate limit persisted after {max_attempts} attempts "
+                    f"(remaining_tokens={info['remaining_tokens']}, "
+                    f"remaining_requests={info['remaining_requests']})."
+                )
+
+            base_wait = (
+                raw_wait
+                if raw_wait is not None
+                else GROQ_FALLBACK_BACKOFF_SECONDS * attempt
+            )
+            wait_seconds = min(max_wait_seconds, max(0.0, base_wait) + GROQ_WAIT_BUFFER_SECONDS)
+            print(
+                f"  Groq rate limited ({limit_type}, source={info['wait_source']}, "
+                f"attempt={attempt}/{max_attempts}); waiting {wait_seconds:.1f}s before retry..."
+            )
+            if wait_seconds > 0:
+                time.sleep(wait_seconds)
+            continue
+
+        resp.raise_for_status()
+        data = resp.json()
+        telemetry = _extract_groq_telemetry(getattr(resp, "headers", None), data)
+
+        text = data["choices"][0]["message"]["content"]
+        text = text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError:
+            print("  ! Raw model output that failed to parse:")
+            print(text[:1000])
+            raise
+
+        # json_object mode requires a top-level object, so we ask for {"clusters": [...]}
+        if isinstance(parsed, dict) and "clusters" in parsed:
+            clusters = parsed["clusters"]
+        elif isinstance(parsed, list):
+            clusters = parsed
+        else:
+            clusters = []
+
+        return clusters, telemetry
+
+    raise RuntimeError("Groq request failed unexpectedly after exhausting attempts.")
+
+
+def call_groq(prompt, config=None):
+    """Send prompt to Groq (gpt-oss-120b) and return parsed JSON array."""
+    clusters, _ = call_groq_with_telemetry(prompt, config=config)
+    return clusters
 
 
 def compute_itch_score(source_posts):
@@ -159,25 +649,55 @@ def compute_itch_score(source_posts):
     return normalized
 
 
-def insert_problem_statements(clusters, posts):
-    """Map source_indices back to real post UUIDs and insert into Supabase."""
-    url = f"{SUPABASE_URL}/rest/v1/problem_statements"
-    headers = {
-        "apikey": SUPABASE_ANON_KEY,
-        "Authorization": f"Bearer {SUPABASE_ANON_KEY}",
-        "Content-Type": "application/json",
-        "Prefer": "return=minimal",
-    }
-
+def build_cluster_rows(
+    clusters,
+    posts,
+    domain=DOMAIN,
+    existing_fingerprints=None,
+):
+    """Map LLM clusters into idempotent rows keyed by cluster_fingerprint."""
+    seen_fingerprints = set(existing_fingerprints or ())
     rows = []
+    skipped_duplicates = 0
+    skipped_ungrounded = 0
+
     for c in clusters:
-        indices = c.get("source_indices", [])
-        source_posts = [posts[i] for i in indices if 0 <= i < len(posts)]
+        raw_indices = c.get("source_indices")
+        indices = raw_indices if isinstance(raw_indices, list) else []
+        seen_post_ids = set()
+        source_posts = []
+        for idx in indices:
+            if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0 or idx >= len(posts):
+                continue
+            post = posts[idx]
+            pid = str(post.get("id") or "").strip()
+            if _UUID_PATTERN.match(pid):
+                pid = pid.lower()
+            if not pid or pid in seen_post_ids:
+                continue
+            seen_post_ids.add(pid)
+            source_posts.append(post)
+
         if not source_posts:
+            skipped_ungrounded += 1
             continue  # never insert an ungrounded problem statement
 
+        source_post_ids = [
+            str(p["id"]).strip().lower()
+            if _UUID_PATTERN.match(str(p["id"]).strip())
+            else str(p["id"]).strip()
+            for p in source_posts
+        ]
+        fingerprint = compute_cluster_fingerprint(
+            domain, source_post_ids, require_non_empty=True
+        )
+        if fingerprint in seen_fingerprints:
+            skipped_duplicates += 1
+            continue
+        seen_fingerprints.add(fingerprint)
+
         rows.append({
-            "domain": DOMAIN,
+            "domain": domain,
             "title": c.get("title", "Untitled"),
             "summary": c.get("summary", ""),
             "gap": c.get("gap", "unknown"),
@@ -185,36 +705,235 @@ def insert_problem_statements(clusters, posts):
             "affected_users": c.get("affected_users", "unknown"),
             "scope_estimate": c.get("scope_estimate", "unknown"),
             "confidence": c.get("confidence", "low"),
-            "source_post_ids": [p["id"] for p in source_posts],
+            "source_post_ids": source_post_ids,
             "itch_score": compute_itch_score(source_posts),
+            "cluster_fingerprint": fingerprint,
         })
 
-    if rows:
-        resp = requests.post(url, headers=headers, json=rows, timeout=30)
-        if resp.status_code not in (200, 201, 204):
-            print(f"  ! Insert failed ({resp.status_code}): {resp.text[:400]}")
-        else:
-            print(f"  Inserted {len(rows)} problem statements")
-    else:
-        print("  No groundable clusters to insert.")
+    return rows, skipped_duplicates, skipped_ungrounded
+
+
+def insert_problem_statements(
+    clusters,
+    posts,
+    config=None,
+    domain=DOMAIN,
+    existing_fingerprints=None,
+):
+    """Map source_indices back to real post UUIDs and upsert idempotently into Supabase."""
+    rows, skipped_duplicates, skipped_ungrounded = build_cluster_rows(
+        clusters,
+        posts,
+        domain=domain,
+        existing_fingerprints=existing_fingerprints,
+    )
+
+    if not rows:
+        print(
+            f"  No new clusters to insert (skipped duplicates: {skipped_duplicates}, "
+            f"ungrounded: {skipped_ungrounded})."
+        )
+        return {
+            "inserted": 0,
+            "skipped_duplicates": skipped_duplicates,
+            "skipped_ungrounded": skipped_ungrounded,
+        }
+
+    cfg = config or get_config()
+    supabase_url = cfg["SUPABASE_URL"].rstrip("/")
+    service_role_key = cfg["SUPABASE_SERVICE_ROLE_KEY"]
+    url = f"{supabase_url}/rest/v1/problem_statements?on_conflict=cluster_fingerprint"
+    headers = {
+        "apikey": service_role_key,
+        "Authorization": f"Bearer {service_role_key}",
+        "Content-Type": "application/json",
+        "Prefer": "resolution=ignore-duplicates,return=representation",
+    }
+
+    print(
+        f"Supabase POST problem_statements (domain={domain}, rows={len(rows)}, attempt=1/1)..."
+    )
+    resp = requests.post(url, headers=headers, json=rows, timeout=30)
+    if resp.status_code not in (200, 201, 204):
+        raise RuntimeError(f"Insert failed ({resp.status_code}): {resp.text[:400]}")
+
+    inserted_count = len(rows)
+    db_conflicts = 0
+    if resp.text and resp.text.strip():
+        try:
+            body = resp.json()
+            if isinstance(body, list):
+                inserted_count = len(body)
+                db_conflicts = max(0, len(rows) - inserted_count)
+        except ValueError:
+            pass
+
+    if existing_fingerprints is not None:
+        for row in rows:
+            existing_fingerprints.add(row["cluster_fingerprint"])
+
+    total_dup_skipped = skipped_duplicates + db_conflicts
+    print(
+        f"  Inserted {inserted_count} new problem statements "
+        f"(duplicates skipped: {total_dup_skipped}, ungrounded: {skipped_ungrounded})"
+    )
+    return {
+        "inserted": inserted_count,
+        "skipped_duplicates": total_dup_skipped,
+        "skipped_ungrounded": skipped_ungrounded,
+    }
+
+
+def run_clustering_pipeline(domain=DOMAIN, batch_size=60, config=None):
+    """Fetch unclustered raw posts across pages and enrich/upsert in bounded batches."""
+    cfg = config or get_config()
+    existing_fingerprints, clustered_post_ids = fetch_existing_clusters(
+        domain, config=cfg
+    )
+    all_posts = fetch_raw_posts(domain, config=cfg)
+
+    if not all_posts:
+        print("No posts found — run the scraper first.")
+        return {
+            "total_posts": 0,
+            "already_clustered_skipped": 0,
+            "unclustered_processed": 0,
+            "batches": 0,
+            "inserted": 0,
+            "skipped_duplicates": 0,
+        }
+
+    unclustered_posts = [
+        p for p in all_posts if str(p.get("id") or "").strip() not in clustered_post_ids
+    ]
+    already_clustered = len(all_posts) - len(unclustered_posts)
+
+    print(
+        f"Found {len(all_posts)} raw posts for domain '{domain}' "
+        f"(already clustered: {already_clustered}, unclustered: {len(unclustered_posts)})."
+    )
+
+    if not unclustered_posts:
+        print("All fetched raw posts are already clustered — nothing to insert.")
+        return {
+            "total_posts": len(all_posts),
+            "already_clustered_skipped": already_clustered,
+            "unclustered_processed": 0,
+            "batches": 0,
+            "inserted": 0,
+            "skipped_duplicates": 0,
+        }
+
+    total_inserted = 0
+    total_dups = 0
+    batches = 0
+    committed_batches = 0
+    last_observed_tokens = None
+
+    for start in range(0, len(unclustered_posts), batch_size):
+        batch = unclustered_posts[start : start + batch_size]
+        batches += 1
+        has_more_batches = (start + batch_size) < len(unclustered_posts)
+        print(
+            f"Sending batch {batches} ({len(batch)} posts) to Groq for clustering + enrichment..."
+        )
+        prompt = build_prompt(batch)
+        try:
+            clusters, telemetry = call_groq_with_telemetry(prompt, config=cfg)
+            usage = telemetry["usage"]
+            rate_limit = telemetry["rate_limit"]
+            if usage["total_tokens"] is not None:
+                last_observed_tokens = usage["total_tokens"]
+            print(
+                f"  Groq returned {len(clusters)} clusters "
+                f"(tokens={usage['total_tokens']}, "
+                f"remaining_tokens={rate_limit['remaining_tokens']}, "
+                f"remaining_requests={rate_limit['remaining_requests']})"
+            )
+            res = insert_problem_statements(
+                clusters,
+                batch,
+                config=cfg,
+                domain=domain,
+                existing_fingerprints=existing_fingerprints,
+            )
+            committed_batches += 1
+            total_inserted += res["inserted"]
+            total_dups += res["skipped_duplicates"]
+        except (requests.RequestException, json.JSONDecodeError, RuntimeError) as exc:
+            raise RuntimeError(
+                f"Batch {batches} failed after {committed_batches} committed batch(es) "
+                f"({total_inserted} cluster(s) persisted): {exc}"
+            ) from exc
+
+        if has_more_batches:
+            rem_requests = rate_limit["remaining_requests"]
+            if rem_requests == 0:
+                reset_req = rate_limit["reset_requests_seconds"]
+                reset_hint = f"{reset_req:.1f}s" if reset_req is not None else "unknown"
+                raise RuntimeError(
+                    f"Stopped after {committed_batches} committed batch(es) "
+                    f"({total_inserted} cluster(s) persisted): Groq daily request quota "
+                    f"exhausted (remaining_requests=0, reset={reset_hint})."
+                )
+
+            rem_tokens = rate_limit["remaining_tokens"]
+            reset_tok = rate_limit["reset_tokens_seconds"]
+            if rem_tokens is not None:
+                estimated_need = (
+                    (last_observed_tokens + GROQ_PACING_TOKEN_BUFFER)
+                    if last_observed_tokens is not None
+                    else (
+                        int(rate_limit["limit_tokens"] * 0.5)
+                        if rate_limit["limit_tokens"] is not None
+                        else 4000
+                    )
+                )
+                if rem_tokens < estimated_need:
+                    cooldown = (
+                        min(
+                            GROQ_MAX_WAIT_SECONDS,
+                            max(0.0, reset_tok) + GROQ_WAIT_BUFFER_SECONDS,
+                        )
+                        if reset_tok is not None
+                        else GROQ_PACING_FALLBACK_SECONDS
+                    )
+                    print(
+                        f"  Cooling down {cooldown:.1f}s before batch {batches + 1} "
+                        f"(remaining_tokens={rem_tokens}, estimated_need={estimated_need})..."
+                    )
+                    if cooldown > 0:
+                        time.sleep(cooldown)
+
+    return {
+        "total_posts": len(all_posts),
+        "already_clustered_skipped": already_clustered,
+        "unclustered_processed": len(unclustered_posts),
+        "batches": batches,
+        "inserted": total_inserted,
+        "skipped_duplicates": total_dups,
+    }
 
 
 def main():
-    print(f"Fetching raw posts for domain: {DOMAIN}")
-    posts = fetch_raw_posts(DOMAIN)
-    print(f"  Got {len(posts)} posts")
+    try:
+        config = get_config()
+    except RuntimeError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        raise SystemExit(1)
 
-    if not posts:
-        print("No posts found — run the scraper first.")
-        return
+    try:
+        summary = run_clustering_pipeline(domain=DOMAIN, config=config)
+    except (requests.RequestException, json.JSONDecodeError, RuntimeError) as exc:
+        print(f"Clustering pipeline failed: {exc}", file=sys.stderr)
+        raise SystemExit(1)
 
-    print("Sending to Groq for clustering + enrichment...")
-    prompt = build_prompt(posts)
-    clusters = call_groq(prompt)
-    print(f"  Groq returned {len(clusters)} clusters")
-
-    insert_problem_statements(clusters, posts)
-    print("\nDone. Check your Supabase 'problem_statements' table.")
+    print(
+        f"\nDone. Processed {summary['unclustered_processed']} unclustered posts in "
+        f"{summary['batches']} batch(es); inserted {summary['inserted']} clusters, "
+        f"skipped {summary['already_clustered_skipped']} already-clustered posts and "
+        f"{summary['skipped_duplicates']} duplicate clusters."
+    )
 
 
 if __name__ == "__main__":

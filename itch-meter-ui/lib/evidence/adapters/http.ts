@@ -1,0 +1,201 @@
+/**
+ * Shared HTTP and text-normalization helpers for source adapters.
+ */
+
+import type { RawCandidate } from "../types";
+
+export const DEFAULT_FETCH_TIMEOUT_MS = 15000;
+
+export type AdapterExecutionResult = {
+  candidates: RawCandidate[];
+  executed_queries: string[];
+  partial_errors: string[];
+};
+
+export class AdapterExecutionError extends Error {
+  readonly executed_queries: string[];
+
+  constructor(message: string, executedQueries: string[]) {
+    super(message);
+    this.name = "AdapterExecutionError";
+    this.executed_queries = [...executedQueries];
+  }
+}
+
+const partialFailuresRegistry = new WeakMap<object, string[]>();
+
+export function recordPartialFailures(target: object, errors: string[]): void {
+  if (errors.length > 0) {
+    partialFailuresRegistry.set(target, [...errors]);
+  }
+}
+
+export function getPartialFailures(target: object): string[] {
+  return partialFailuresRegistry.get(target) ?? [];
+}
+
+export async function settleQueryTasks<T>(
+  tasks: Array<() => Promise<T>>,
+  sourceLabel: string,
+  executedQueries?: string[]
+): Promise<{ results: T[]; errors: string[] }> {
+  if (tasks.length === 0) {
+    return { results: [], errors: [] };
+  }
+
+  const settled = await Promise.allSettled(tasks.map((run) => run()));
+  const results: T[] = [];
+  const errors: string[] = [];
+
+  for (const entry of settled) {
+    if (entry.status === "fulfilled") {
+      results.push(entry.value);
+    } else {
+      errors.push(
+        entry.reason instanceof Error
+          ? entry.reason.message
+          : String(entry.reason ?? `${sourceLabel} request failed`)
+      );
+    }
+  }
+
+  if (results.length === 0 && errors.length > 0) {
+    const message = `${sourceLabel} failed (${errors[0]})`;
+    if (executedQueries) {
+      throw new AdapterExecutionError(message, executedQueries);
+    }
+    throw new Error(message);
+  }
+
+  return { results, errors };
+}
+
+export async function runSingleQueryWithTelemetry(
+  queries: string[],
+  runner: (query: string) => Promise<RawCandidate[]>
+): Promise<AdapterExecutionResult> {
+  const query = queries[0];
+  if (!query) {
+    return { candidates: [], executed_queries: [], partial_errors: [] };
+  }
+
+  try {
+    const candidates = await runner(query);
+    return { candidates, executed_queries: [query], partial_errors: [] };
+  } catch (err) {
+    throw new AdapterExecutionError(
+      err instanceof Error ? err.message : "Adapter request failed",
+      [query]
+    );
+  }
+}
+
+export async function fetchJsonWithTimeout<T>(
+  url: string,
+  options?: {
+    headers?: Record<string, string>;
+    timeoutMs?: number;
+  }
+): Promise<T> {
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const resp = await fetch(url, {
+      headers: {
+        "User-Agent": "PS-Itch-Meter/1.0 (+https://github.com/PAVITRASR/PS-ITCH-METER)",
+        ...options?.headers,
+      },
+      signal: controller.signal,
+    });
+
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status} ${resp.statusText}`);
+    }
+
+    return (await resp.json()) as T;
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") {
+      throw new Error(`Request timed out after ${timeoutMs}ms`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+export function stripHtml(input: string | null | undefined): string {
+  if (!input) return "";
+  return input
+    .replace(/<[^>]*>/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&nbsp;/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function truncateExcerpt(text: string, maxLen = 420): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
+export function toIsoDateOrNull(value: string | number | null | undefined): string | null {
+  if (value === null || value === undefined || value === "") return null;
+  const date =
+    typeof value === "number"
+      ? new Date(value > 1e12 ? value : value * 1000)
+      : new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  return date.toISOString();
+}
+
+const DOI_RESOLVER_HOSTS = new Set([
+  "doi.org",
+  "www.doi.org",
+  "dx.doi.org",
+  "www.dx.doi.org",
+]);
+
+const DOI_BODY_PATTERN = /^10\.\d{4,9}\/[^\s?#]+$/;
+
+/**
+ * Normalizes DOI strings and doi.org/dx.doi.org URLs into canonical lowercase "10.xxxx/..." form.
+ */
+export function normalizeDoi(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  let candidate = raw.trim();
+  if (!candidate) return null;
+
+  if (/^https?:\/\//i.test(candidate)) {
+    try {
+      const parsed = new URL(candidate);
+      if (!DOI_RESOLVER_HOSTS.has(parsed.hostname.toLowerCase())) {
+        return null;
+      }
+      candidate = decodeURIComponent(parsed.pathname).replace(/^\/+/, "");
+    } catch {
+      return null;
+    }
+  } else {
+    candidate = candidate.replace(/^doi:\s*/i, "").trim();
+  }
+
+  candidate = candidate.replace(/\/+$/, "").replace(/[.,;]+$/, "").toLowerCase();
+  return DOI_BODY_PATTERN.test(candidate) ? candidate : null;
+}
+
+export function extractOpenAlexShortId(rawId: string | null | undefined): string | null {
+  if (typeof rawId !== "string") return null;
+  const trimmed = rawId.trim();
+  if (!trimmed) return null;
+  const match = trimmed.match(/openalex\.org\/(W\d+)/i);
+  if (match) return match[1].toUpperCase();
+  if (/^W\d+$/i.test(trimmed)) return trimmed.toUpperCase();
+  return trimmed;
+}
