@@ -363,12 +363,16 @@ def _extract_groq_telemetry(headers, data=None):
     total_tokens = _parse_optional_int(usage.get("total_tokens"))
     if total_tokens is None and prompt_tokens is not None and completion_tokens is not None:
         total_tokens = prompt_tokens + completion_tokens
+    details_raw = usage.get("completion_tokens_details")
+    details = details_raw if isinstance(details_raw, dict) else {}
+    reasoning_tokens = _parse_optional_int(details.get("reasoning_tokens"))
 
     return {
         "usage": {
             "prompt_tokens": prompt_tokens,
             "completion_tokens": completion_tokens,
             "total_tokens": total_tokens,
+            "reasoning_tokens": reasoning_tokens,
         },
         "rate_limit": {
             "limit_requests": _parse_optional_int(_get_header_ci(headers, "x-ratelimit-limit-requests")),
@@ -574,8 +578,38 @@ def call_groq_with_telemetry(
         data = resp.json()
         telemetry = _extract_groq_telemetry(getattr(resp, "headers", None), data)
 
-        text = data["choices"][0]["message"]["content"]
-        text = text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+        choices = data.get("choices") if isinstance(data, dict) else None
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise RuntimeError("Groq API returned unexpected response shape: missing choices.")
+        choice0 = choices[0]
+        finish_reason = choice0.get("finish_reason")
+        message = choice0.get("message")
+        if not isinstance(message, dict):
+            raise RuntimeError(
+                f"Groq API returned unexpected choice shape: missing message "
+                f"(finish_reason={finish_reason})."
+            )
+
+        reasoning_tokens = telemetry["usage"].get("reasoning_tokens")
+        reasoning_suffix = (
+            f", reasoning_tokens={reasoning_tokens}"
+            if reasoning_tokens is not None
+            else ""
+        )
+
+        content = message.get("content")
+        if not isinstance(content, str) or not content.strip():
+            raise RuntimeError(
+                f"Groq API returned empty content "
+                f"(finish_reason={finish_reason}{reasoning_suffix})."
+            )
+
+        text = content.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+        if not text:
+            raise RuntimeError(
+                f"Groq API returned empty content "
+                f"(finish_reason={finish_reason}{reasoning_suffix})."
+            )
 
         try:
             parsed = json.loads(text)
@@ -584,13 +618,30 @@ def call_groq_with_telemetry(
             print(text[:1000])
             raise
 
+        top_level_keys = list(parsed.keys()) if isinstance(parsed, dict) else None
+        telemetry["finish_reason"] = finish_reason
+        telemetry["top_level_keys"] = top_level_keys
+
         # json_object mode requires a top-level object, so we ask for {"clusters": [...]}
-        if isinstance(parsed, dict) and "clusters" in parsed:
+        if isinstance(parsed, dict):
+            if "clusters" not in parsed:
+                raise RuntimeError(
+                    f"Groq JSON response missing 'clusters' key "
+                    f"(top_level_keys={top_level_keys}, finish_reason={finish_reason}{reasoning_suffix})."
+                )
             clusters = parsed["clusters"]
+            if not isinstance(clusters, list):
+                raise RuntimeError(
+                    f"Groq JSON 'clusters' value must be a list, got {type(clusters).__name__} "
+                    f"(top_level_keys={top_level_keys}, finish_reason={finish_reason}{reasoning_suffix})."
+                )
         elif isinstance(parsed, list):
             clusters = parsed
         else:
-            clusters = []
+            raise RuntimeError(
+                f"Groq JSON response must be a dict or list, got {type(parsed).__name__} "
+                f"(finish_reason={finish_reason}{reasoning_suffix})."
+            )
 
         return clusters, telemetry
 
@@ -844,9 +895,15 @@ def run_clustering_pipeline(domain=DOMAIN, batch_size=60, config=None):
             rate_limit = telemetry["rate_limit"]
             if usage["total_tokens"] is not None:
                 last_observed_tokens = usage["total_tokens"]
+            reasoning_part = (
+                f", reasoning_tokens={usage['reasoning_tokens']}"
+                if usage.get("reasoning_tokens") is not None
+                else ""
+            )
             print(
                 f"  Groq returned {len(clusters)} clusters "
-                f"(tokens={usage['total_tokens']}, "
+                f"(finish_reason={telemetry.get('finish_reason')}, "
+                f"tokens={usage['total_tokens']}{reasoning_part}, "
                 f"remaining_tokens={rate_limit['remaining_tokens']}, "
                 f"remaining_requests={rate_limit['remaining_requests']})"
             )

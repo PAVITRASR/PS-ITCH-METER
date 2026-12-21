@@ -1253,6 +1253,125 @@ class TestGroqRateLimitReliability(unittest.TestCase):
         self.assertEqual(stored_rows[0]["cluster_fingerprint"], batch1_fp)
         self.assertNotEqual(stored_rows[1]["cluster_fingerprint"], batch1_fp)
 
+    def test_8_missing_clusters_key_raises_with_top_level_keys(self):
+        resp = make_mock_response(
+            200,
+            json_data={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": json.dumps({"problems": [], "meta": {"ok": True}})},
+                    }
+                ],
+                "usage": {"total_tokens": 300},
+            },
+        )
+        with patch.object(ce.requests, "post", return_value=resp):
+            with self.assertRaises(RuntimeError) as ctx:
+                ce.call_groq_with_telemetry("prompt", config=self.cfg)
+        msg = str(ctx.exception)
+        self.assertIn("problems", msg)
+        self.assertIn("meta", msg)
+        self.assertIn("finish_reason=stop", msg)
+
+    def test_9_non_list_clusters_or_scalar_json_raises_runtime_error(self):
+        for bad_payload in ({"clusters": None}, {"clusters": {"title": "single"}}):
+            resp = make_mock_response(
+                200,
+                json_data={
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {"content": json.dumps(bad_payload)},
+                        }
+                    ],
+                },
+            )
+            with patch.object(ce.requests, "post", return_value=resp):
+                with self.assertRaises(RuntimeError):
+                    ce.call_groq_with_telemetry("prompt", config=self.cfg)
+
+        scalar_resp = make_mock_response(
+            200,
+            json_data={
+                "choices": [
+                    {"finish_reason": "stop", "message": {"content": "null"}},
+                ],
+            },
+        )
+        with patch.object(ce.requests, "post", return_value=scalar_resp):
+            with self.assertRaises(RuntimeError) as ctx_scalar:
+                ce.call_groq_with_telemetry("prompt", config=self.cfg)
+        self.assertIn("NoneType", str(ctx_scalar.exception))
+
+    def test_10_empty_or_none_content_with_finish_reason_length_raises(self):
+        for empty_content in (None, "", "   "):
+            resp = make_mock_response(
+                200,
+                json_data={
+                    "choices": [
+                        {
+                            "finish_reason": "length",
+                            "message": {"content": empty_content, "reasoning": "long chain"},
+                        }
+                    ],
+                    "usage": {
+                        "total_tokens": 4096,
+                        "completion_tokens_details": {"reasoning_tokens": 4096},
+                    },
+                },
+            )
+            with patch.object(ce.requests, "post", return_value=resp):
+                with self.assertRaises(RuntimeError) as ctx:
+                    ce.call_groq_with_telemetry("prompt", config=self.cfg)
+            msg = str(ctx.exception)
+            self.assertIn("finish_reason=length", msg)
+            self.assertIn("reasoning_tokens=4096", msg)
+
+    def test_11_explicit_empty_clusters_returns_empty_and_logs_diagnostics(self):
+        resp = make_mock_response(
+            200,
+            json_data={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": json.dumps({"clusters": []})},
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 1000,
+                    "completion_tokens": 150,
+                    "total_tokens": 1150,
+                    "completion_tokens_details": {"reasoning_tokens": 120},
+                },
+            },
+        )
+        with patch.object(ce.requests, "post", return_value=resp):
+            clusters, telemetry = ce.call_groq_with_telemetry("prompt", config=self.cfg)
+
+        self.assertEqual(clusters, [])
+        self.assertEqual(telemetry["finish_reason"], "stop")
+        self.assertEqual(telemetry["top_level_keys"], ["clusters"])
+        self.assertEqual(telemetry["usage"]["reasoning_tokens"], 120)
+
+        stdout_buf = io.StringIO()
+        with contextlib.redirect_stdout(stdout_buf), patch.object(
+            ce.requests,
+            "get",
+            side_effect=[
+                make_mock_response(200, json_data=[]),
+                make_mock_response(200, json_data=self.posts[:2]),
+            ],
+        ), patch.object(ce.requests, "post", return_value=resp):
+            summary = ce.run_clustering_pipeline(domain="fintech", batch_size=2, config=self.cfg)
+
+        self.assertEqual(summary["inserted"], 0)
+        logs = stdout_buf.getvalue()
+        self.assertIn("finish_reason=stop", logs)
+        self.assertIn("reasoning_tokens=120", logs)
+        self.assertNotIn(self.cfg["GROQ_API_KEY"], logs)
+        self.assertNotIn(self.posts[0]["title"], logs)
+
 
 if __name__ == "__main__":
     unittest.main()
