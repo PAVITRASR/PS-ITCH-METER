@@ -1373,5 +1373,161 @@ class TestGroqRateLimitReliability(unittest.TestCase):
         self.assertNotIn(self.posts[0]["title"], logs)
 
 
+class TestMultiDomainCliAndIsolation(unittest.TestCase):
+    def setUp(self):
+        self.cfg = {
+            "SUPABASE_URL": "https://example.supabase.co",
+            "SUPABASE_SERVICE_ROLE_KEY": "test-service-key",
+            "GROQ_API_KEY": "test-groq-key",
+        }
+        self.posts = [
+            {
+                "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                "title": "CI/CD pipeline takes 45 minutes per PR",
+                "points": 80,
+                "num_comments": 12,
+                "url": "https://example.com/ci",
+                "created_at_source": "2026-03-01T00:00:00Z",
+            }
+        ]
+
+    def test_scrape_hn_domain_cli_defaults_normalization_and_validation(self):
+        self.assertEqual(sh.DOMAIN, "fintech")
+        self.assertEqual(sh.KEYWORDS, sh.DOMAIN_KEYWORDS["fintech"])
+        self.assertEqual(len(sh.DOMAIN_KEYWORDS["fintech"]), 16)
+        for starter in ("devtools", "security", "ai_tooling", "healthcare"):
+            self.assertEqual(len(sh.DOMAIN_KEYWORDS[starter]), 8)
+
+        self.assertEqual(sh.parse_args([]).domain, "fintech")
+        self.assertEqual(sh.parse_args(["--domain", " DevTools "]).domain, "devtools")
+
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            with self.assertRaises(SystemExit) as ctx:
+                sh.parse_args(["--domain", "nonexistent_domain"])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("Unsupported domain", stderr_buf.getvalue())
+
+    def test_scrape_hn_pipeline_writes_selected_domain_and_logs(self):
+        posted_payloads = []
+        seen_keywords = []
+
+        def fake_hn_get(url, params=None, timeout=None):
+            seen_keywords.append(params["query"])
+            return make_mock_response(
+                200,
+                json_data={
+                    "hits": [
+                        {
+                            "objectID": f"hn-{len(seen_keywords)}",
+                            "title": f"Pain: {params['query']}",
+                            "points": 25,
+                            "num_comments": 5,
+                            "created_at": "2026-03-01T00:00:00Z",
+                        }
+                    ]
+                },
+            )
+
+        def fake_supabase_post(url, headers=None, json=None, timeout=None):
+            posted_payloads.extend(json)
+            return make_mock_response(201, text="")
+
+        stdout_buf = io.StringIO()
+        with contextlib.redirect_stdout(stdout_buf), patch.object(
+            sh.requests, "get", side_effect=fake_hn_get
+        ), patch.object(sh.requests, "post", side_effect=fake_supabase_post):
+            with patch.object(sh, "get_config", return_value=self.cfg):
+                sh.main(["--domain", "devtools"])
+
+        self.assertEqual(seen_keywords, sh.DOMAIN_KEYWORDS["devtools"])
+        self.assertEqual(len(posted_payloads), len(sh.DOMAIN_KEYWORDS["devtools"]))
+        self.assertTrue(all(r["domain"] == "devtools" for r in posted_payloads))
+        logs = stdout_buf.getvalue()
+        self.assertIn("Scraping Hacker News for domain 'devtools'", logs)
+        self.assertIn("Done (domain 'devtools')", logs)
+
+    def test_cluster_and_enrich_cli_defaults_and_blank_rejection(self):
+        self.assertEqual(ce.parse_args([]).domain, "fintech")
+        self.assertEqual(ce.parse_args(["--domain", "  AI_Tooling  "]).domain, "ai_tooling")
+
+        stderr_buf = io.StringIO()
+        with contextlib.redirect_stderr(stderr_buf):
+            with self.assertRaises(SystemExit) as ctx:
+                ce.parse_args(["--domain", "   "])
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertIn("non-empty", stderr_buf.getvalue())
+
+    def test_build_prompt_uses_passed_domain(self):
+        devtools_prompt = ce.build_prompt(self.posts, domain="devtools")
+        self.assertIn('about the "devtools" domain', devtools_prompt)
+        self.assertNotIn('about the "fintech" domain', devtools_prompt)
+        self.assertNotIn("fintech", devtools_prompt)
+
+    def test_non_fintech_clustering_produces_distinct_domain_scoped_fingerprints(self):
+        fintech_fp = ce.compute_cluster_fingerprint(
+            "fintech", [self.posts[0]["id"]], require_non_empty=True
+        )
+        captured = {"prompts": [], "inserted_rows": [], "get_domains": []}
+
+        def fake_get(url, headers=None, params=None, timeout=None):
+            captured["get_domains"].append(params.get("domain"))
+            if "problem_statements" in url:
+                return make_mock_response(200, json_data=[])
+            return make_mock_response(200, json_data=self.posts)
+
+        def fake_post(url, headers=None, json=None, timeout=None):
+            if "api.groq.com" in url:
+                captured["prompts"].append(json["messages"][0]["content"])
+                return make_mock_response(
+                    200,
+                    json_data={
+                        "choices": [
+                            {
+                                "finish_reason": "stop",
+                                "message": {
+                                    "content": __import__("json").dumps(
+                                        {
+                                            "clusters": [
+                                                {
+                                                    "title": "Slow CI/CD pull request feedback",
+                                                    "summary": "Developers report 45-minute PR pipelines.",
+                                                    "gap": "Fast incremental builds",
+                                                    "existing_solutions": "unknown",
+                                                    "affected_users": "Backend engineers",
+                                                    "scope_estimate": "semester",
+                                                    "confidence": "low",
+                                                    "source_indices": [0],
+                                                }
+                                            ]
+                                        }
+                                    )
+                                },
+                            }
+                        ],
+                        "usage": {"total_tokens": 1200},
+                    },
+                )
+            captured["inserted_rows"].extend(json)
+            return make_mock_response(201, json_data=json)
+
+        with patch.object(ce.requests, "get", side_effect=fake_get), patch.object(
+            ce.requests, "post", side_effect=fake_post
+        ), patch.object(ce, "get_config", return_value=self.cfg):
+            ce.main(["--domain", "devtools"])
+
+        self.assertEqual(captured["get_domains"], ["eq.devtools", "eq.devtools"])
+        self.assertEqual(len(captured["prompts"]), 1)
+        self.assertIn('about the "devtools" domain', captured["prompts"][0])
+        self.assertEqual(len(captured["inserted_rows"]), 1)
+        row = captured["inserted_rows"][0]
+        self.assertEqual(row["domain"], "devtools")
+        self.assertNotEqual(row["cluster_fingerprint"], fintech_fp)
+        self.assertEqual(
+            row["cluster_fingerprint"],
+            ce.compute_cluster_fingerprint("devtools", [self.posts[0]["id"]], require_non_empty=True),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@ Anti-hallucination design:
 - Every output problem statement carries source_post_ids back to raw_posts
 """
 
+import argparse
 import hashlib
 import json
 import math
@@ -240,7 +241,7 @@ def fetch_raw_posts(domain, limit=None, page_size=100, max_pages=50, config=None
     return all_posts
 
 
-def build_prompt(posts):
+def build_prompt(posts, domain=DOMAIN):
     """Construct the anti-hallucination clustering + enrichment prompt."""
     posts_block = "\n".join(
         f"[{i}] id={p['id']} | title=\"{p['title']}\" | points={p['points']} | "
@@ -248,7 +249,7 @@ def build_prompt(posts):
         for i, p in enumerate(posts)
     )
 
-    return f"""You are analyzing REAL posts scraped from Hacker News about the "{DOMAIN}" domain.
+    return f"""You are analyzing REAL posts scraped from Hacker News about the "{domain}" domain.
 Below is a numbered list of real posts with their database IDs.
 
 STRICT RULES:
@@ -837,6 +838,9 @@ def insert_problem_statements(
 
 def run_clustering_pipeline(domain=DOMAIN, batch_size=60, config=None):
     """Fetch unclustered raw posts across pages and enrich/upsert in bounded batches."""
+    domain = (domain or "").strip().lower()
+    if not domain:
+        raise ValueError("Domain must be a non-empty string.")
     cfg = config or get_config()
     existing_fingerprints, clustered_post_ids = fetch_existing_clusters(
         domain, config=cfg
@@ -888,7 +892,7 @@ def run_clustering_pipeline(domain=DOMAIN, batch_size=60, config=None):
         print(
             f"Sending batch {batches} ({len(batch)} posts) to Groq for clustering + enrichment..."
         )
-        prompt = build_prompt(batch)
+        prompt = build_prompt(batch, domain=domain)
         try:
             clusters, telemetry = call_groq_with_telemetry(prompt, config=cfg)
             usage = telemetry["usage"]
@@ -972,7 +976,31 @@ def run_clustering_pipeline(domain=DOMAIN, batch_size=60, config=None):
     }
 
 
-def main():
+def _parse_non_empty_domain(raw_domain):
+    """Normalize --domain flag and reject blank or whitespace-only values."""
+    normalized = (raw_domain or "").strip().lower()
+    if not normalized:
+        raise argparse.ArgumentTypeError("Domain must be a non-empty string.")
+    return normalized
+
+
+def parse_args(argv=None):
+    """Parse CLI arguments for clustering and enrichment."""
+    parser = argparse.ArgumentParser(
+        description="Cluster unclustered raw_posts into problem_statements for a target domain."
+    )
+    parser.add_argument(
+        "--domain",
+        default=DOMAIN,
+        type=_parse_non_empty_domain,
+        help=f"Target domain slug (default: {DOMAIN}).",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    args = parse_args(argv)
+
     try:
         config = get_config()
     except RuntimeError as exc:
@@ -980,13 +1008,14 @@ def main():
         raise SystemExit(1)
 
     try:
-        summary = run_clustering_pipeline(domain=DOMAIN, config=config)
-    except (requests.RequestException, json.JSONDecodeError, RuntimeError) as exc:
+        summary = run_clustering_pipeline(domain=args.domain, config=config)
+    except (requests.RequestException, json.JSONDecodeError, RuntimeError, ValueError) as exc:
         print(f"Clustering pipeline failed: {exc}", file=sys.stderr)
         raise SystemExit(1)
 
     print(
-        f"\nDone. Processed {summary['unclustered_processed']} unclustered posts in "
+        f"\nDone (domain '{args.domain}'). "
+        f"Processed {summary['unclustered_processed']} unclustered posts in "
         f"{summary['batches']} batch(es); inserted {summary['inserted']} clusters, "
         f"skipped {summary['already_clustered_skipped']} already-clustered posts and "
         f"{summary['skipped_duplicates']} duplicate clusters."
