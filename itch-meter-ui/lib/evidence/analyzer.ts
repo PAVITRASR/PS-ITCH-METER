@@ -7,13 +7,16 @@ import type {
   AnalysisResult,
   AnalysisStatus,
   DomainClassification,
+  ExistingSolutionItem,
   GapVerdict,
   PipelineDiagnostics,
   RejectedCandidateSummary,
   SearchAuditEntry,
   SourceCoverageSummary,
+  UnmetPainItem,
 } from "./types";
 import {
+  hasSufficientUxGapSignal,
   prevalidateCandidates,
   validateAndSynthesizeEvidence,
 } from "./validator";
@@ -22,7 +25,17 @@ export type AnalyzerDependencies = {
   classify?: typeof classifyProblemStatement;
   selectSources?: typeof selectSourcesWithCoverage;
   retrieveCandidates?: typeof retrieveCandidatesFromSources;
-  validateAndSynthesize?: typeof validateAndSynthesizeEvidence;
+  validateAndSynthesize?: (
+    ...args: Parameters<typeof validateAndSynthesizeEvidence>
+  ) => Promise<
+    Omit<
+      Awaited<ReturnType<typeof validateAndSynthesizeEvidence>>,
+      "existingSolutionItems" | "unmetPainItems"
+    > & {
+      existingSolutionItems?: ExistingSolutionItem[];
+      unmetPainItems?: UnmetPainItem[];
+    }
+  >;
 };
 
 export function sanitizeErrorReason(rawError: string | undefined): string {
@@ -263,16 +276,31 @@ export async function analyzeProblemStatement(
   const { score, note } = computeUxItchScore(userExperience);
   const domainLabel = classification.domain_label || classification.domain;
 
+  const unmetPainCount = validated.unmetPainItems?.length ?? 0;
+  const downgradedThinUx =
+    userExperience.length > 0 &&
+    validated.gapVerdict === "gap_found" &&
+    !hasSufficientUxGapSignal(userExperience.length, unmetPainCount);
+
   let status: AnalysisStatus;
   let effectiveScoreNote = note;
-  let effectiveGapExplanation = validated.gapExplanation;
+  let effectiveGapExplanation =
+    downgradedThinUx &&
+    !validated.gapExplanation.includes("at least 2 validated UX sources")
+      ? `${validated.gapExplanation} (Single accepted UX item lacks grounded unmet-pain themes; at least 2 validated UX sources or 1 grounded unmet-pain entry are required to confirm a market gap.)`
+      : validated.gapExplanation;
   const effectiveGapVerdict: GapVerdict =
-    userExperience.length === 0
+    userExperience.length === 0 || downgradedThinUx
       ? "insufficient_evidence"
       : validated.gapVerdict;
 
   if (userExperience.length > 0) {
     status = "verified";
+    if (userExperience.length === 1 && unmetPainCount === 0) {
+      effectiveScoreNote = `${note} Single-source UX signal with zero grounded unmet-pain themes; insufficient on its own to confirm a market gap.`;
+    } else if (userExperience.length === 1) {
+      effectiveScoreNote = `${note} Thin single-source UX sample; additional independent UX sources will strengthen confidence.`;
+    }
   } else if (authoritative.length > 0) {
     status = "partial_evidence";
     effectiveScoreNote =
@@ -314,6 +342,8 @@ export async function analyzeProblemStatement(
     gap_explanation: effectiveGapExplanation,
     existing_solutions: validated.existingSolutions,
     affected_users: validated.affectedUsers,
+    existing_solution_items: validated.existingSolutionItems ?? [],
+    unmet_pain_items: validated.unmetPainItems ?? [],
     authoritative_evidence: authoritative,
     user_experience_evidence: userExperience,
     sources_searched: validated.auditEntries,

@@ -1,14 +1,17 @@
 import { normalizeDoi } from "./adapters/http";
+import { isCommunityOrReviewUrl } from "./adapters/webSearch";
 import { callGroqJson } from "./groqClient";
 import type {
   DomainClassification,
   ExcerptKind,
+  ExistingSolutionItem,
   GapVerdict,
   ProvenanceReference,
   RawCandidate,
   RejectedCandidateSummary,
   SearchAuditEntry,
   SourceDefinition,
+  UnmetPainItem,
   ValidatedEvidence,
 } from "./types";
 
@@ -221,6 +224,31 @@ export type PrevalidatedCandidate = RawCandidate & {
   freshness_note: string | null;
 };
 
+function isWebSearchCommunityCandidate(
+  allowedSource: SourceDefinition,
+  c: RawCandidate
+): boolean {
+  return (
+    allowedSource.id === "web_search" &&
+    c.evidence_category === "user_experience" &&
+    c.metadata?.web_role === "community_review" &&
+    isCommunityOrReviewUrl(c.url)
+  );
+}
+
+function isGithubUrl(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl.trim()).hostname.toLowerCase();
+    return (
+      host === "github.com" ||
+      host === "www.github.com" ||
+      host === "gist.github.com"
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Deterministic structural validation: source identity check, URL validation,
  * publication date validation, native-ID & cross-source scholarly deduplication.
@@ -248,7 +276,11 @@ export function prevalidateCandidates(
 
   for (const c of candidates) {
     const allowedSource = allowedById.get(c.source_id);
-    if (!allowedSource || allowedSource.evidence_category !== c.evidence_category) {
+    const categoryAllowed =
+      Boolean(allowedSource) &&
+      (allowedSource!.evidence_category === c.evidence_category ||
+        isWebSearchCommunityCandidate(allowedSource!, c));
+    if (!categoryAllowed) {
       rejected.push({
         source_id: c.source_id,
         title: c.title,
@@ -508,11 +540,27 @@ type SemanticEvalResponse = {
   gap_explanation?: string;
   existing_solutions?: string;
   affected_users?: string;
+  existing_solution_items?: Array<{
+    name?: string;
+    coverage?: string;
+    summary?: string;
+    source_urls?: unknown;
+  }>;
+  unmet_pain_items?: Array<{
+    theme?: string;
+    summary?: string;
+    severity?: string;
+    source_urls?: unknown;
+  }>;
 };
 
-export const GLOBAL_EVAL_CAP = 12;
+export const GLOBAL_EVAL_CAP = 18;
 export const PER_SOURCE_EVAL_CAP = 3;
-export const CATEGORY_BASE_QUOTA = 6;
+export const WEB_SEARCH_EVAL_CAP = 8;
+export const GITHUB_REPOS_CAP_WITH_WEB = 2;
+export const AUTH_BASE_QUOTA = 10;
+export const UX_BASE_QUOTA = 8;
+export const CATEGORY_BASE_QUOTA = AUTH_BASE_QUOTA;
 
 const NON_ASCII_CHAR_PATTERN = /[^\x00-\x7F]/;
 
@@ -532,11 +580,21 @@ function extractQuerySignals(
 ): { phrases: string[]; tokens: string[] } {
   const categoryQueries =
     category === "authoritative"
-      ? classification.search_queries.authoritative
-      : classification.search_queries.user_experience;
+      ? [
+          ...classification.search_queries.authoritative,
+          ...(classification.search_queries.direct ?? []),
+          ...(classification.search_queries.adjacent ?? []),
+        ]
+      : [
+          ...classification.search_queries.user_experience,
+          ...(classification.search_queries.complaints ?? []),
+        ];
   const fallbackQueries = [
     ...classification.search_queries.authoritative,
     ...classification.search_queries.user_experience,
+    ...(classification.search_queries.direct ?? []),
+    ...(classification.search_queries.adjacent ?? []),
+    ...(classification.search_queries.complaints ?? []),
   ];
   const rawQueries =
     categoryQueries.length > 0
@@ -618,6 +676,7 @@ type RankedPrevalidated = {
   candidate: PrevalidatedCandidate;
   originalIndex: number;
   contentTier: number;
+  webMirrorTier: number;
   lexicalRelevance: number;
   timestamp: number;
   engagement: number;
@@ -632,35 +691,40 @@ function compareRankedCandidates(
   if (a.contentTier !== b.contentTier) {
     return b.contentTier - a.contentTier;
   }
-  // 2. Lexical relevance to pipeline search queries
+  // 2. Inside web_search, prefer web store/SaaS/product/review pages over GitHub mirrors
+  if (a.webMirrorTier !== b.webMirrorTier) {
+    return b.webMirrorTier - a.webMirrorTier;
+  }
+  // 3. Lexical relevance to pipeline search queries
   const relDiff = b.lexicalRelevance - a.lexicalRelevance;
   if (Math.abs(relDiff) > 1e-9) {
     return relDiff;
   }
-  // 3. For same-HN-thread tie-breaking when both are substantive, prefer story over comment
+  // 4. For same-HN-thread tie-breaking when both are substantive, prefer story over comment
   if (a.hnStoryTieBreaker !== b.hnStoryTieBreaker) {
     return b.hnStoryTieBreaker - a.hnStoryTieBreaker;
   }
-  // 4. Recency (when dates are available; missing dates never cause rejection)
+  // 5. Recency (when dates are available; missing dates never cause rejection)
   if (a.timestamp !== b.timestamp) {
     return b.timestamp - a.timestamp;
   }
-  // 5. Source-provided engagement (no artificial default when absent/zero)
+  // 6. Source-provided engagement (no artificial default when absent/zero)
   if (a.engagement !== b.engagement) {
     return b.engagement - a.engagement;
   }
-  // 6. Deterministic original retrieval order
+  // 7. Deterministic original retrieval order
   return a.originalIndex - b.originalIndex;
 }
 
 function rankAndCapSourceBucket(
   sourceId: string,
-  items: RankedPrevalidated[]
+  items: RankedPrevalidated[],
+  cap = PER_SOURCE_EVAL_CAP
 ): PrevalidatedCandidate[] {
   const sorted = [...items].sort(compareRankedCandidates);
 
   if (sourceId !== "hacker_news") {
-    return sorted.slice(0, PER_SOURCE_EVAL_CAP).map((r) => r.candidate);
+    return sorted.slice(0, cap).map((r) => r.candidate);
   }
 
   // Conservative HN thread-concentration guard: allow at most 1 representative per
@@ -670,7 +734,7 @@ function rankAndCapSourceBucket(
   const selected: PrevalidatedCandidate[] = [];
 
   for (const entry of sorted) {
-    if (selected.length >= PER_SOURCE_EVAL_CAP) break;
+    if (selected.length >= cap) break;
     const rawThread = entry.candidate.metadata?.thread_id;
     const threadId =
       typeof rawThread === "string" && rawThread.trim()
@@ -692,10 +756,14 @@ function buildCategoryRoundRobinQueue(
   items: PrevalidatedCandidate[],
   originalIndices: Map<PrevalidatedCandidate, number>,
   phrases: string[],
-  tokens: string[]
+  tokens: string[],
+  prioritizeToolsOverScholarly = false
 ): PrevalidatedCandidate[] {
   if (items.length === 0) return [];
 
+  const hasNonGithubWeb = items.some(
+    (c) => c.source_id === "web_search" && !isGithubUrl(c.url)
+  );
   const buckets = new Map<string, RankedPrevalidated[]>();
   const sourceOrder: string[] = [];
 
@@ -707,6 +775,8 @@ function buildCategoryRoundRobinQueue(
       sourceOrder.push(c.source_id);
     }
     const contentTier = isMetadataOnlyContent(c) ? 0 : 1;
+    const webMirrorTier =
+      c.source_id === "web_search" && isGithubUrl(c.url) ? -1 : 0;
     const hnStoryTieBreaker =
       c.source_id === "hacker_news" &&
       contentTier > 0 &&
@@ -718,6 +788,7 @@ function buildCategoryRoundRobinQueue(
       candidate: c,
       originalIndex: originalIndices.get(c) ?? 0,
       contentTier,
+      webMirrorTier,
       lexicalRelevance: computeLexicalRelevance(c, phrases, tokens),
       timestamp: parseTimestampOrNegInf(c.published_at),
       engagement: getEngagementValue(c),
@@ -725,15 +796,92 @@ function buildCategoryRoundRobinQueue(
     });
   }
 
-  const perSourceQueues = sourceOrder.map((srcId) =>
-    rankAndCapSourceBucket(srcId, buckets.get(srcId)!)
+  let orderedSources: string[];
+  if (prioritizeToolsOverScholarly) {
+    // Product/tool-focused technology queries: web_search -> github_repos -> other -> openalex
+    const toolPriority = new Map<string, number>([
+      ["web_search", 0],
+      ["github_repos", 1],
+      ["openalex", 3],
+    ]);
+    orderedSources = [...sourceOrder].sort((a, b) => {
+      const pa = toolPriority.get(a) ?? 2;
+      const pb = toolPriority.get(b) ?? 2;
+      return pa !== pb ? pa - pb : sourceOrder.indexOf(a) - sourceOrder.indexOf(b);
+    });
+  } else if (hasNonGithubWeb) {
+    orderedSources = [
+      ...sourceOrder.filter((id) => id !== "github_repos"),
+      ...sourceOrder.filter((id) => id === "github_repos"),
+    ];
+  } else {
+    orderedSources = sourceOrder;
+  }
+
+  const perSourceQueues = orderedSources.map((srcId) => {
+    const cap =
+      srcId === "web_search"
+        ? WEB_SEARCH_EVAL_CAP
+        : hasNonGithubWeb && srcId === "github_repos"
+          ? GITHUB_REPOS_CAP_WITH_WEB
+          : PER_SOURCE_EVAL_CAP;
+    return {
+      srcId,
+      queue: rankAndCapSourceBucket(srcId, buckets.get(srcId)!, cap),
+    };
+  });
+  const maxRounds = Math.max(
+    PER_SOURCE_EVAL_CAP,
+    ...perSourceQueues.map((entry) => entry.queue.length)
   );
 
+  // For technology queries, prioritize web_search + github_repos (with web_search ahead
+  // of github_repos) before OpenAlex scholarly papers consume slots.
+  if (prioritizeToolsOverScholarly && buckets.has("openalex")) {
+    const nonOpenAlexQueues = perSourceQueues
+      .filter((entry) => entry.srcId !== "openalex")
+      .map((entry) => entry.queue);
+    const oaQueue =
+      perSourceQueues.find((entry) => entry.srcId === "openalex")?.queue ?? [];
+
+    const ordered: PrevalidatedCandidate[] = [];
+    for (let round = 0; round < maxRounds; round += 1) {
+      for (const queue of nonOpenAlexQueues) {
+        if (round < queue.length) {
+          ordered.push(queue[round]);
+        }
+      }
+    }
+    ordered.push(...oaQueue);
+    return ordered;
+  }
+
+  // When non-GitHub web_search results coexist with github_repos, give web_search
+  // dedicated round-robin priority before github_repos claims remaining slots.
   const ordered: PrevalidatedCandidate[] = [];
-  for (let round = 0; round < PER_SOURCE_EVAL_CAP; round += 1) {
-    for (const queue of perSourceQueues) {
-      if (round < queue.length) {
-        ordered.push(queue[round]);
+  if (hasNonGithubWeb && buckets.has("github_repos")) {
+    const nonGithubQueues = perSourceQueues
+      .filter((entry) => entry.srcId !== "github_repos")
+      .map((entry) => entry.queue);
+    const ghQueue =
+      perSourceQueues.find((entry) => entry.srcId === "github_repos")?.queue ??
+      [];
+
+    for (let round = 0; round < maxRounds; round += 1) {
+      for (const queue of nonGithubQueues) {
+        if (round < queue.length) {
+          ordered.push(queue[round]);
+        }
+      }
+    }
+    ordered.push(...ghQueue);
+    return ordered;
+  }
+
+  for (let round = 0; round < maxRounds; round += 1) {
+    for (const entry of perSourceQueues) {
+      if (round < entry.queue.length) {
+        ordered.push(entry.queue[round]);
       }
     }
   }
@@ -744,8 +892,7 @@ function buildCategoryRoundRobinQueue(
 /**
  * Deterministically ranks prevalidated candidates within each source, guards against
  * HN thread concentration, performs source-level round-robin selection per category,
- * and allocates the 12-slot budget symmetrically (6 authoritative + 6 UX with unused
- * capacity reallocation).
+ * and allocates the 18-slot budget (10 authoritative + 8 UX with unused capacity reallocation).
  */
 export function selectBalancedEvalCandidates(
   candidates: PrevalidatedCandidate[],
@@ -783,21 +930,24 @@ export function selectBalancedEvalCandidates(
     "user_experience"
   );
 
+  const prioritizeToolsOverScholarly = classification.domain === "technology";
   const authQueue = buildCategoryRoundRobinQueue(
     authItems,
     originalIndices,
     authSignals.phrases,
-    authSignals.tokens
+    authSignals.tokens,
+    prioritizeToolsOverScholarly
   );
   const uxQueue = buildCategoryRoundRobinQueue(
     uxItems,
     originalIndices,
     uxSignals.phrases,
-    uxSignals.tokens
+    uxSignals.tokens,
+    false
   );
 
-  let authCount = Math.min(CATEGORY_BASE_QUOTA, authQueue.length);
-  let uxCount = Math.min(CATEGORY_BASE_QUOTA, uxQueue.length);
+  let authCount = Math.min(AUTH_BASE_QUOTA, authQueue.length);
+  let uxCount = Math.min(UX_BASE_QUOTA, uxQueue.length);
   let spare = GLOBAL_EVAL_CAP - (authCount + uxCount);
 
   if (spare > 0 && authQueue.length > authCount) {
@@ -821,6 +971,159 @@ export function selectBalancedEvalCandidates(
   return { selected, skipped };
 }
 
+function buildAcceptedUrlLookup(items: ValidatedEvidence[]): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const item of items) {
+    if (item.url) {
+      map.set(item.url, item.url);
+      const canon = canonicalizeUrl(item.url);
+      if (canon) map.set(canon, item.url);
+    }
+    if (item.original_url) {
+      map.set(item.original_url, item.url);
+      const canonOrig = canonicalizeUrl(item.original_url);
+      if (canonOrig && !map.has(canonOrig)) map.set(canonOrig, item.url);
+    }
+  }
+  return map;
+}
+
+function filterGroundedUrls(
+  rawUrls: unknown,
+  allowedLookup: Map<string, string>
+): string[] {
+  if (!Array.isArray(rawUrls) || allowedLookup.size === 0) return [];
+  const grounded: string[] = [];
+  const seen = new Set<string>();
+
+  for (const entry of rawUrls) {
+    if (typeof entry !== "string") continue;
+    const trimmed = entry.trim();
+    if (!trimmed) continue;
+    const matched =
+      allowedLookup.get(trimmed) ??
+      (() => {
+        const canon = canonicalizeUrl(trimmed);
+        return canon ? allowedLookup.get(canon) : undefined;
+      })();
+    if (!matched || seen.has(matched)) continue;
+    seen.add(matched);
+    grounded.push(matched);
+  }
+
+  return grounded;
+}
+
+function sanitizeExistingSolutionItems(
+  rawItems: SemanticEvalResponse["existing_solution_items"],
+  acceptedLookup: Map<string, string>
+): ExistingSolutionItem[] {
+  if (!Array.isArray(rawItems) || acceptedLookup.size === 0) return [];
+  const out: ExistingSolutionItem[] = [];
+
+  for (const item of rawItems) {
+    if (!item || typeof item !== "object") continue;
+    const name = typeof item.name === "string" ? item.name.trim() : "";
+    const summary = typeof item.summary === "string" ? item.summary.trim() : "";
+    const sourceUrls = filterGroundedUrls(item.source_urls, acceptedLookup);
+    if (!name || !summary || sourceUrls.length === 0) continue;
+
+    const coverage: ExistingSolutionItem["coverage"] =
+      item.coverage === "direct" ||
+      item.coverage === "adjacent" ||
+      item.coverage === "open_source"
+        ? item.coverage
+        : "direct";
+
+    out.push({ name, coverage, summary, source_urls: sourceUrls });
+  }
+
+  return out;
+}
+
+function sanitizeUnmetPainItems(
+  rawItems: SemanticEvalResponse["unmet_pain_items"],
+  acceptedUxLookup: Map<string, string>
+): UnmetPainItem[] {
+  if (!Array.isArray(rawItems) || acceptedUxLookup.size === 0) return [];
+  const out: UnmetPainItem[] = [];
+
+  for (const item of rawItems) {
+    if (!item || typeof item !== "object") continue;
+    const theme = typeof item.theme === "string" ? item.theme.trim() : "";
+    const summary = typeof item.summary === "string" ? item.summary.trim() : "";
+    const sourceUrls = filterGroundedUrls(item.source_urls, acceptedUxLookup);
+    if (!theme || !summary || sourceUrls.length === 0) continue;
+
+    const severity: UnmetPainItem["severity"] =
+      item.severity === "high" ||
+      item.severity === "medium" ||
+      item.severity === "low"
+        ? item.severity
+        : "medium";
+
+    out.push({ theme, summary, severity, source_urls: sourceUrls });
+  }
+
+  return out;
+}
+
+function resolveExistingSolutionsSummary(
+  rawSummary: string | undefined,
+  existingSolutionItems: ExistingSolutionItem[],
+  accepted: ValidatedEvidence[]
+): string {
+  if (accepted.length === 0) return "unknown";
+
+  const trimmed = rawSummary?.trim() ?? "";
+  const isPlaceholder =
+    !trimmed ||
+    /^(unknown|none|n\/a|na|null|insufficient evidence)$/i.test(trimmed);
+
+  if (!isPlaceholder) {
+    return trimmed;
+  }
+
+  if (existingSolutionItems.length > 0) {
+    return existingSolutionItems.map((item) => item.name).join(", ");
+  }
+
+  const priorArt = accepted.filter(
+    (c) =>
+      c.source_id === "github_repos" ||
+      (c.source_id === "web_search" && c.metadata?.web_role !== "community_review")
+  );
+  if (priorArt.length > 0) {
+    const names = Array.from(
+      new Set(
+        priorArt
+          .map((c) => {
+            if (typeof c.metadata?.repo_name === "string" && c.metadata.repo_name.trim()) {
+              return c.metadata.repo_name.trim();
+            }
+            return c.title
+              .replace(/\s*\(\d+\s+stars?\)$/i, "")
+              .split(/\s+[—–|]\s+/)[0]
+              .trim();
+          })
+          .filter(Boolean)
+      )
+    );
+    if (names.length > 0) {
+      return names.slice(0, 5).join(", ");
+    }
+  }
+
+  return "unknown";
+}
+
+export function hasSufficientUxGapSignal(
+  uxCount: number,
+  unmetPainCount: number
+): boolean {
+  return uxCount >= 2 || (uxCount >= 1 && unmetPainCount >= 1);
+}
+
 /**
  * Semantic validation and grounded synthesis over candidate titles AND excerpts.
  * Strictly separates authoritative evidence from user-experience evidence and
@@ -840,6 +1143,8 @@ export async function validateAndSynthesizeEvidence(
   gapExplanation: string;
   existingSolutions: string;
   affectedUsers: string;
+  existingSolutionItems: ExistingSolutionItem[];
+  unmetPainItems: UnmetPainItem[];
 }> {
   if (candidates.length === 0) {
     return {
@@ -851,6 +1156,8 @@ export async function validateAndSynthesizeEvidence(
         "No candidate sources matched the search queries across the selected domain sources.",
       existingSolutions: "unknown",
       affectedUsers: "insufficient evidence",
+      existingSolutionItems: [],
+      unmetPainItems: [],
     };
   }
 
@@ -875,7 +1182,7 @@ export async function validateAndSynthesizeEvidence(
       const limitationNote = c.content_limitation
         ? ` | limitation="${c.content_limitation}"`
         : "";
-      return `[${i}] ${c.source_name} (${c.evidence_category}) | provenance=${provenance}${limitationNote} | ${c.published_at?.slice(0, 10) ?? "unknown"} | title="${c.title}" | excerpt="${shortExcerpt}"`;
+      return `[${i}] ${c.source_name} (${c.evidence_category}) | provenance=${provenance}${limitationNote} | ${c.published_at?.slice(0, 10) ?? "unknown"} | url=${c.url} | title="${c.title}" | excerpt="${shortExcerpt}"`;
     })
     .join("\n");
 
@@ -895,9 +1202,9 @@ STRICT VALIDATION RULES:
    - Do NOT treat anonymous forum posts as verified regulatory/factual authority.
 6. Set "gap_verdict":
    - If ZERO user_experience candidates are accepted (authoritative-only or empty), you MUST set "gap_verdict": "insufficient_evidence". Authoritative evidence alone NEVER confirms a market gap or validated UX demand.
-   - Set "gap_found" ONLY when accepted user_experience evidence directly indicates recurring friction or unmet user needs.
+   - Set "gap_found" ONLY when accepted user_experience evidence directly indicates recurring friction or unmet user needs (at least 2 validated UX sources OR at least 1 grounded unmet_pain_items entry). A single standalone compatibility question without concrete unmet pain is "insufficient_evidence".
    - Set "well_served" ONLY when accepted user_experience evidence clearly shows existing tools/processes adequately solve the problem.
-7. Never invent competitors, statistics, or user segments not present in the accepted excerpts.
+7. Never invent competitors, statistics, or user segments not present in the accepted excerpts. However, whenever ANY accepted GitHub repository, Chrome Web Store/SaaS/product page, or blog tool describes existing prior art for the problem, you MUST list those concrete tools/repos in both "existing_solutions" and "existing_solution_items" (never output "unknown" when prior art was accepted).
 8. In "gap_explanation", NEVER mention raw candidate index numbers (e.g. "indices 7,8"). Refer to sources by their publication/platform name or title. If at least one candidate is accepted yet "gap_verdict" is "insufficient_evidence", explain briefly what the accepted sources cover and what specific claim or UX evidence remains unverified.
 
 CANDIDATES:
@@ -917,12 +1224,28 @@ Respond with ONLY a JSON object:
   "gap_verdict": "gap_found | well_served | insufficient_evidence",
   "gap_explanation": "grounded summary citing accepted evidence, or clear explanation of why evidence is insufficient",
   "existing_solutions": "tools/processes/institutions mentioned in accepted sources, or 'unknown'",
-  "affected_users": "user groups evidenced in accepted sources, or 'insufficient evidence'"
+  "affected_users": "user groups evidenced in accepted sources, or 'insufficient evidence'",
+  "existing_solution_items": [
+    {
+      "name": "Existing product, tool, repo, or process name grounded in accepted sources",
+      "coverage": "direct | adjacent | open_source",
+      "summary": "1 sentence explaining what it solves",
+      "source_urls": ["exact url copied from an accepted candidate above"]
+    }
+  ],
+  "unmet_pain_items": [
+    {
+      "theme": "Recurring unmet pain theme grounded in accepted user_experience sources",
+      "summary": "1 sentence describing the recurring friction",
+      "severity": "high | medium | low",
+      "source_urls": ["exact url copied from an accepted user_experience candidate above"]
+    }
+  ]
 }`;
 
   const parsed = await callGroqJson<SemanticEvalResponse>(prompt, {
     temperature: 0.1,
-    maxTokens: 2200,
+    maxTokens: 3500,
   });
 
   const evalByIndex = new Map<
@@ -985,11 +1308,24 @@ Respond with ONLY a JSON object:
     }
   });
 
-  const acceptedUxCount = accepted.filter(
+  const acceptedUx = accepted.filter(
     (e) => e.evidence_category === "user_experience"
-  ).length;
+  );
+  const acceptedUxCount = acceptedUx.length;
 
-  const gapVerdict: GapVerdict =
+  const acceptedLookup = buildAcceptedUrlLookup(accepted);
+  const acceptedUxLookup = buildAcceptedUrlLookup(acceptedUx);
+
+  const existingSolutionItems = sanitizeExistingSolutionItems(
+    parsed.existing_solution_items,
+    acceptedLookup
+  );
+  const unmetPainItems = sanitizeUnmetPainItems(
+    parsed.unmet_pain_items,
+    acceptedUxLookup
+  );
+
+  const rawGapVerdict: GapVerdict =
     accepted.length === 0 || acceptedUxCount === 0
       ? "insufficient_evidence"
       : parsed.gap_verdict === "gap_found" ||
@@ -998,13 +1334,23 @@ Respond with ONLY a JSON object:
         ? parsed.gap_verdict
         : "insufficient_evidence";
 
+  const downgradedThinUx =
+    rawGapVerdict === "gap_found" &&
+    !hasSufficientUxGapSignal(acceptedUxCount, unmetPainItems.length);
+
+  const gapVerdict: GapVerdict = downgradedThinUx
+    ? "insufficient_evidence"
+    : rawGapVerdict;
+
   const rawExplanation = parsed.gap_explanation?.trim() || "insufficient evidence";
   const gapExplanation =
     accepted.length === 0
       ? "Candidate sources were retrieved, but none passed domain and problem-relevance validation."
       : acceptedUxCount === 0
         ? `${rawExplanation} (Authoritative context only; no validated user-experience evidence is available to confirm user frustration or a market gap.)`
-        : rawExplanation;
+        : downgradedThinUx
+          ? `${rawExplanation} (Single accepted UX item lacks grounded unmet-pain themes; at least 2 validated UX sources or 1 grounded unmet-pain entry are required to confirm a market gap.)`
+          : rawExplanation;
 
   return {
     accepted,
@@ -1012,13 +1358,16 @@ Respond with ONLY a JSON object:
     auditEntries: Array.from(auditById.values()),
     gapVerdict,
     gapExplanation,
-    existingSolutions:
-      accepted.length === 0
-        ? "unknown"
-        : parsed.existing_solutions?.trim() || "unknown",
+    existingSolutions: resolveExistingSolutionsSummary(
+      parsed.existing_solutions,
+      existingSolutionItems,
+      accepted
+    ),
     affectedUsers:
       accepted.length === 0
         ? "insufficient evidence"
         : parsed.affected_users?.trim() || "insufficient evidence",
+    existingSolutionItems,
+    unmetPainItems,
   };
 }

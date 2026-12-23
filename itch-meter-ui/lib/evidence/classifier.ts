@@ -231,6 +231,82 @@ function sanitizeQueries(queries: unknown): string[] {
   return out.slice(0, 3);
 }
 
+const EXPANSION_LEADING_FILLER = /^(please|search|find|how to|why is|why are|what is)\s+/i;
+
+/**
+ * Sanitizes natural-language expansion queries (`direct`, `adjacent`, `complaints`)
+ * while preserving action verbs, tool/category words, and complaint phrasing
+ * (e.g. "alternative", "frustrating", "workaround"). Caps at 3 queries (up to 8 words each).
+ */
+export function sanitizeExpansionQueries(queries: unknown): string[] {
+  if (!Array.isArray(queries)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+
+  for (const q of queries) {
+    if (typeof q !== "string") continue;
+    const cleaned = q
+      .trim()
+      .replace(EXPANSION_LEADING_FILLER, "")
+      .replace(/["`]+/g, "")
+      .replace(/\s+/g, " ")
+      .trim();
+
+    const words = cleaned.split(/\s+/).filter(Boolean).slice(0, 8);
+    const compact = words.join(" ").trim();
+    if (
+      compact.length >= 4 &&
+      compact.length <= 90 &&
+      !seen.has(compact.toLowerCase())
+    ) {
+      seen.add(compact.toLowerCase());
+      out.push(compact);
+    }
+  }
+
+  return out.slice(0, 3);
+}
+
+const REVIEW_FORUM_QUERY_PATTERN =
+  /\b(reddit|review|reviews|forum|g2|trustpilot|capterra|hacker\s*news)\b/i;
+
+/**
+ * Ensures the `complaints` bucket includes at least one review/forum-oriented
+ * phrasing (e.g., "<topic> review OR reddit OR frustrating") without exceeding 3 queries.
+ */
+export function ensureReviewForumComplaintQuery(
+  complaints: string[],
+  fallbackTopics: string[] = []
+): string[] {
+  const cleaned = sanitizeExpansionQueries(complaints);
+  const existingIdx = cleaned.findIndex((q) => REVIEW_FORUM_QUERY_PATTERN.test(q));
+  if (existingIdx !== -1) {
+    if (existingIdx === 0) return cleaned;
+    return [
+      cleaned[existingIdx],
+      ...cleaned.slice(0, existingIdx),
+      ...cleaned.slice(existingIdx + 1),
+    ];
+  }
+
+  const seed = cleaned[0] || sanitizeExpansionQueries(fallbackTopics)[0] || "";
+  if (!seed) return cleaned;
+
+  const topicWords = seed
+    .replace(/\b(alternative|frustrating|problems?|complaints?|issues?|workarounds?)\b/gi, "")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 4);
+  const topic = (topicWords.length > 0 ? topicWords : seed.split(/\s+/).slice(0, 4)).join(" ");
+  const reviewQuery = sanitizeExpansionQueries([
+    `${topic} review OR reddit OR frustrating`,
+  ])[0];
+
+  if (!reviewQuery) return cleaned;
+  return [reviewQuery, ...cleaned].slice(0, 3);
+}
+
 /**
  * Classifies a submitted problem statement using an open-ended domain model:
  * primary domain slug + human-readable label, subdomain, secondary domains,
@@ -257,7 +333,13 @@ export async function classifyProblemStatement(
       ],
       reasoning:
         "The statement is too brief to reliably determine a domain, target user group, or searchable problem.",
-      search_queries: { authoritative: [], user_experience: [] },
+      search_queries: {
+        authoritative: [],
+        user_experience: [],
+        direct: [],
+        adjacent: [],
+        complaints: [],
+      },
     };
   }
 
@@ -280,9 +362,14 @@ STRICT RULES:
 4. Provide a clean human-readable "domain_label" (e.g. "Fashion & Retail", "Renewable Energy", "Agriculture").
 5. Infer "geographic_context" if implied by terminology or named region (e.g. "India" for "encumbrance certificate" / "Aadhaar" / "mandi", "US" for "401k" / "HIPAA" / "SEC", otherwise "global").
 6. Set "clarification_questions": [] whenever "is_ambiguous" is false. Only populate "clarification_questions" when "is_ambiguous" is true.
-7. Generate STRICTLY 2-to-3 word noun/topic keyword phrases (NEVER sentences, NEVER verbs/questions like "why are..." or "how to...", and NEVER solution jargon like "portal", "platform", "app", "system", "stakeholders", "complaints"):
-   - "authoritative": 2 noun phrases suited for scholarly papers, official statistics, or regulatory/policy publications (e.g. "apparel sizing standards", "cloud IAM governance").
-   - "user_experience": 2 noun phrases suited for user discussions, forums, bug/complaint trackers, or practitioner Q&A (e.g. "clothing sizing returns", "cloud IAM permissions").
+7. Generate targeted search queries:
+   - "authoritative" and "user_experience": STRICTLY 2-to-3 word noun/topic keyword phrases for scholarly/regulatory/forum APIs (NEVER sentences, NEVER verbs/questions, and NEVER solution jargon like "portal", "platform", "app", "system", "stakeholders", "complaints"):
+     - "authoritative": 2 noun phrases suited for scholarly papers, official statistics, or regulatory/policy publications (e.g. "apparel sizing standards", "cloud IAM governance").
+     - "user_experience": 2 noun phrases suited for domain Q&A forums or complaint trackers (e.g. "clothing sizing returns", "cloud IAM permissions").
+   - "direct", "adjacent", and "complaints": up to 3 short natural-language queries each (3-7 words) for live web and GitHub discovery (verbs, tool categories, and complaint terms allowed):
+     - "direct": direct competing products, software tools, or open-source solutions addressing this problem (e.g. "open source expense tracking receipt OCR").
+     - "adjacent": indirect substitutes, manual workarounds, or neighboring tools people currently use instead (e.g. "spreadsheet invoice reconciliation workaround").
+     - "complaints": practitioner or user frustration phrasing mentioning limitations, pain points, or seeking alternatives; MUST include at least one review/forum-oriented query (e.g. "expense tracking software review OR reddit OR frustrating", "Notion calendar alternative problems").
 
 Problem statement: ${JSON.stringify(trimmed)}
 
@@ -299,18 +386,27 @@ Respond with ONLY a JSON object:
   "reasoning": "1-2 sentences",
   "search_queries": {
     "authoritative": ["query1", "query2"],
-    "user_experience": ["query1", "query2"]
+    "user_experience": ["query1", "query2"],
+    "direct": ["query1", "query2"],
+    "adjacent": ["query1", "query2"],
+    "complaints": ["query1", "query2"]
   }
 }`;
 
   const raw = await callGroqJson<Partial<DomainClassification>>(prompt, {
     temperature: 0.1,
-    maxTokens: 900,
+    maxTokens: 1100,
   });
 
   const normalizedPrimary = normalizeDomain(raw.domain);
   const authQueries = sanitizeQueries(raw.search_queries?.authoritative);
   const uxQueries = sanitizeQueries(raw.search_queries?.user_experience);
+  const directQueries = sanitizeExpansionQueries(raw.search_queries?.direct);
+  const adjacentQueries = sanitizeExpansionQueries(raw.search_queries?.adjacent);
+  const complaintQueries = ensureReviewForumComplaintQuery(
+    sanitizeExpansionQueries(raw.search_queries?.complaints),
+    [...uxQueries, ...directQueries]
+  );
 
   const isAmbiguous =
     Boolean(raw.is_ambiguous) ||
@@ -370,10 +466,19 @@ Respond with ONLY a JSON object:
         ? raw.reasoning.trim()
         : "Classified based on domain terminology in the problem statement.",
     search_queries: isAmbiguous
-      ? { authoritative: [], user_experience: [] }
+      ? {
+          authoritative: [],
+          user_experience: [],
+          direct: [],
+          adjacent: [],
+          complaints: [],
+        }
       : {
           authoritative: authQueries,
           user_experience: uxQueries,
+          direct: directQueries,
+          adjacent: adjacentQueries,
+          complaints: complaintQueries,
         },
   };
 }

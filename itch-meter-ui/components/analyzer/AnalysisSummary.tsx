@@ -3,6 +3,16 @@
 import ItchMeter from "@/components/ItchMeter";
 import { ANALYSIS_STATUS_META, GAP_VERDICT_HEADING } from "@/lib/analysisUi";
 import type { AnalysisResult } from "@/lib/evidence/types";
+import { safeHttpUrl } from "@/lib/urlUtils";
+
+const COVERAGE_BADGE_LABEL: Record<
+  "direct" | "adjacent" | "open_source",
+  string
+> = {
+  direct: "Direct",
+  adjacent: "Adjacent",
+  open_source: "Open source",
+};
 
 export default function AnalysisSummary({
   result,
@@ -82,6 +92,120 @@ export default function AnalysisSummary({
             </span>
           </div>
         </div>
+
+        {((result.existing_solution_items?.length ?? 0) > 0 ||
+          (result.unmet_pain_items?.length ?? 0) > 0) && (
+          <div
+            className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t"
+            style={{ borderColor: "var(--line)" }}
+          >
+            <div>
+              <span className="font-medium block text-xs uppercase tracking-wide mb-2">
+                Existing Solutions ({result.existing_solution_items?.length ?? 0})
+              </span>
+              {(result.existing_solution_items?.length ?? 0) === 0 ? (
+                <p className="text-xs" style={{ color: "var(--ink-soft)" }}>
+                  No grounded existing solutions cited.
+                </p>
+              ) : (
+                <ul className="space-y-2.5 text-xs">
+                  {result.existing_solution_items!.map((sol, idx) => (
+                    <li
+                      key={`${sol.name}-${idx}`}
+                      className="pl-3 border-l-2 space-y-1"
+                      style={{ borderColor: "var(--line)" }}
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-medium">{sol.name}</span>
+                        <span
+                          className="px-1.5 py-0.5 rounded-full text-[11px]"
+                          style={{
+                            border: "1px solid var(--line)",
+                            color: "var(--ink-soft)",
+                          }}
+                        >
+                          {COVERAGE_BADGE_LABEL[sol.coverage]}
+                        </span>
+                      </div>
+                      <p style={{ color: "var(--ink-soft)" }}>{sol.summary}</p>
+                      <div className="flex flex-wrap gap-2">
+                        {sol.source_urls.map((rawUrl) => {
+                          const href = safeHttpUrl(rawUrl);
+                          if (!href) return null;
+                          return (
+                            <a
+                              key={href}
+                              href={href}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="underline underline-offset-2 break-all"
+                              style={{ color: "var(--ink)" }}
+                            >
+                              {href}
+                            </a>
+                          );
+                        })}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            <div>
+              <span className="font-medium block text-xs uppercase tracking-wide mb-2">
+                Unmet Pain ({result.unmet_pain_items?.length ?? 0})
+              </span>
+              {(result.unmet_pain_items?.length ?? 0) === 0 ? (
+                <p className="text-xs" style={{ color: "var(--ink-soft)" }}>
+                  No validated UX unmet-pain themes cited.
+                </p>
+              ) : (
+                <ul className="space-y-2.5 text-xs">
+                  {result.unmet_pain_items!.map((pain, idx) => (
+                    <li
+                      key={`${pain.theme}-${idx}`}
+                      className="pl-3 border-l-2 space-y-1"
+                      style={{ borderColor: "var(--line)" }}
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-medium">{pain.theme}</span>
+                        <span
+                          className="px-1.5 py-0.5 rounded-full text-[11px] uppercase"
+                          style={{
+                            border: "1px solid var(--line)",
+                            color: "var(--ink-soft)",
+                          }}
+                        >
+                          {pain.severity}
+                        </span>
+                      </div>
+                      <p style={{ color: "var(--ink-soft)" }}>{pain.summary}</p>
+                      <div className="flex flex-wrap gap-2">
+                        {pain.source_urls.map((rawUrl) => {
+                          const href = safeHttpUrl(rawUrl);
+                          if (!href) return null;
+                          return (
+                            <a
+                              key={href}
+                              href={href}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="underline underline-offset-2 break-all"
+                              style={{ color: "var(--ink)" }}
+                            >
+                              {href}
+                            </a>
+                          );
+                        })}
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </div>
+        )}
       </div>
 
       <div

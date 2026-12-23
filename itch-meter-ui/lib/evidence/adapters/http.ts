@@ -93,7 +93,9 @@ export async function runSingleQueryWithTelemetry(
 export async function fetchJsonWithTimeout<T>(
   url: string,
   options?: {
+    method?: "GET" | "POST";
     headers?: Record<string, string>;
+    body?: string;
     timeoutMs?: number;
   }
 ): Promise<T> {
@@ -103,10 +105,12 @@ export async function fetchJsonWithTimeout<T>(
 
   try {
     const resp = await fetch(url, {
+      method: options?.method ?? "GET",
       headers: {
         "User-Agent": "PS-Itch-Meter/1.0 (+https://github.com/PAVITRASR/PS-ITCH-METER)",
         ...options?.headers,
       },
+      ...(options?.body !== undefined ? { body: options.body } : {}),
       signal: controller.signal,
     });
 
@@ -198,4 +202,52 @@ export function extractOpenAlexShortId(rawId: string | null | undefined): string
   if (match) return match[1].toUpperCase();
   if (/^W\d+$/i.test(trimmed)) return trimmed.toUpperCase();
   return trimmed;
+}
+
+/**
+ * Compacts verbose natural-language expansion queries into core keywords
+ * so strict keyword-AND search backends do not collapse to zero hits.
+ */
+export function compactKeywordQuery(
+  rawQuery: string,
+  fillerWords: Set<string>,
+  maxWords = 3
+): string {
+  const words = rawQuery
+    .trim()
+    .replace(/[^\p{L}\p{N}\s_-]+/gu, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+  if (words.length <= maxWords) {
+    const filtered = words.filter((w) => !fillerWords.has(w.toLowerCase()));
+    return (filtered.length >= 2 ? filtered : words).join(" ");
+  }
+
+  const core = words.filter((w) => !fillerWords.has(w.toLowerCase()));
+  const selected = (core.length >= 2 ? core : words).slice(0, maxWords);
+  return selected.join(" ");
+}
+
+/**
+ * Compacts and case-insensitively deduplicates queries up to maxQueries.
+ */
+export function dedupeCompactedQueries(
+  queries: string[],
+  compactFn: (raw: string) => string,
+  maxQueries = 2
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+
+  for (const raw of queries) {
+    const q = compactFn(raw);
+    if (!q) continue;
+    const key = q.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(q);
+    if (out.length >= maxQueries) break;
+  }
+
+  return out;
 }

@@ -1,5 +1,7 @@
 import type { RawCandidate, SourceDefinition } from "../types";
 import {
+  compactKeywordQuery,
+  dedupeCompactedQueries,
   fetchJsonWithTimeout,
   recordPartialFailures,
   settleQueryTasks,
@@ -10,6 +12,65 @@ import {
 } from "./http";
 
 const HN_SEARCH_URL = "https://hn.algolia.com/api/v1/search";
+
+const HN_FILLER_WORDS = new Set([
+  "review",
+  "reviews",
+  "complaint",
+  "complaints",
+  "lag",
+  "tool",
+  "tools",
+  "assistant",
+  "software",
+  "platform",
+  "app",
+  "apps",
+  "system",
+  "solution",
+  "solutions",
+  "alternative",
+  "alternatives",
+  "workaround",
+  "workarounds",
+  "frustrating",
+  "frustration",
+  "problem",
+  "problems",
+  "issue",
+  "issues",
+  "reddit",
+  "forum",
+  "g2",
+  "trustpilot",
+  "capterra",
+  "open",
+  "source",
+  "opensource",
+  "best",
+  "top",
+  "for",
+  "with",
+  "using",
+  "how",
+  "to",
+  "and",
+  "or",
+  "the",
+  "a",
+  "an",
+  "in",
+  "on",
+  "of",
+]);
+
+/**
+ * Compacts verbose natural-language complaint phrases into 2-3 core keywords
+ * so HN Algolia's strict term matching does not collapse to zero hits.
+ */
+export function compactHackerNewsQuery(rawQuery: string): string {
+  return compactKeywordQuery(rawQuery, HN_FILLER_WORDS, 3);
+}
 
 type HNHit = {
   objectID: string;
@@ -36,7 +97,10 @@ export async function executeHackerNews(
   queries: string[]
 ): Promise<AdapterExecutionResult> {
   const candidates: RawCandidate[] = [];
-  const dispatched = queries.slice(0, 2);
+  const dispatched = dedupeCompactedQueries(queries, compactHackerNewsQuery, 2);
+  if (dispatched.length === 0) {
+    return { candidates: [], executed_queries: [], partial_errors: [] };
+  }
 
   const tasks = dispatched.flatMap((query) => [
     async (): Promise<HNTaskBatch> => {

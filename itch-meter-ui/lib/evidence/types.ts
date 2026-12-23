@@ -26,7 +26,9 @@ export type SourceType =
   | "complaint_database"
   | "qa_forum"
   | "tech_discussion"
-  | "issue_tracker";
+  | "issue_tracker"
+  | "web_search"
+  | "code_repository";
 
 export type CredibilityLevel = "high" | "medium";
 
@@ -43,6 +45,9 @@ export type DomainClassification = {
   search_queries: {
     authoritative: string[];
     user_experience: string[];
+    direct?: string[];
+    adjacent?: string[];
+    complaints?: string[];
   };
 };
 
@@ -236,6 +241,20 @@ export type GapVerdict =
   | "well_served"
   | "insufficient_evidence";
 
+export type ExistingSolutionItem = {
+  name: string;
+  coverage: "direct" | "adjacent" | "open_source";
+  summary: string;
+  source_urls: string[];
+};
+
+export type UnmetPainItem = {
+  theme: string;
+  summary: string;
+  severity: "high" | "medium" | "low";
+  source_urls: string[];
+};
+
 export type AnalysisResult = {
   status: AnalysisStatus;
   classification: DomainClassification;
@@ -246,6 +265,8 @@ export type AnalysisResult = {
   gap_explanation: string;
   existing_solutions: string;
   affected_users: string;
+  existing_solution_items?: ExistingSolutionItem[];
+  unmet_pain_items?: UnmetPainItem[];
   authoritative_evidence: ValidatedEvidence[];
   user_experience_evidence: ValidatedEvidence[];
   sources_searched: SearchAuditEntry[];

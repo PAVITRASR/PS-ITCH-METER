@@ -71,6 +71,24 @@ function hasExplicitSecondaryEligibility(
   );
 }
 
+function isSourceAvailableForRun(
+  source: SourceDefinition,
+  classification: DomainClassification
+): boolean {
+  if (source.id === "web_search") {
+    return Boolean(
+      process.env.EXA_API_KEY?.trim() || process.env.TAVILY_API_KEY?.trim()
+    );
+  }
+  if (source.id === "github_repos") {
+    return (
+      (classification.search_queries.direct?.length ?? 0) > 0 ||
+      (classification.search_queries.adjacent?.length ?? 0) > 0
+    );
+  }
+  return true;
+}
+
 function rankSource(
   source: SourceDefinition,
   classification: DomainClassification,
@@ -118,6 +136,10 @@ function rankSource(
   } else if (isCrossDomainFallback) {
     matchKind = isPrimary ? "primary" : isSecondary ? "secondary" : "fallback";
     score += isPrimary ? 8 : isSecondary ? 6 : 4;
+    // For product/tool-focused technology queries, prefer live web_search ahead of OpenAlex
+    if (classification.domain === "technology" && source.id === "web_search") {
+      score += 4;
+    }
   }
 
   if (
@@ -253,11 +275,16 @@ export function selectSourcesWithCoverage(
     };
   }
 
-  const maxAuth = options?.maxAuthoritative ?? 2;
+  const webSearchConfigured = Boolean(
+    process.env.EXA_API_KEY?.trim() || process.env.TAVILY_API_KEY?.trim()
+  );
+  const maxAuth = options?.maxAuthoritative ?? (webSearchConfigured ? 3 : 2);
   const maxUx = options?.maxUserExperience ?? 3;
   const excludedGeo: Array<{ source_id: string; reason: string }> = [];
 
-  const ranked = SOURCE_REGISTRY.filter((s) => s.enabled)
+  const ranked = SOURCE_REGISTRY.filter(
+    (s) => s.enabled && isSourceAvailableForRun(s, classification)
+  )
     .map((source) => rankSource(source, classification, excludedGeo))
     .filter((entry): entry is RankedSource => entry !== null);
 

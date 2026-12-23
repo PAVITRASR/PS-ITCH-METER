@@ -11,9 +11,10 @@ import type {
   SourceType,
 } from "../lib/evidence/types";
 import {
-  CATEGORY_BASE_QUOTA,
+  AUTH_BASE_QUOTA,
   GLOBAL_EVAL_CAP,
   PER_SOURCE_EVAL_CAP,
+  UX_BASE_QUOTA,
   prevalidateCandidates,
   selectBalancedEvalCandidates,
   validateAndSynthesizeEvidence,
@@ -92,17 +93,23 @@ function countBySource(items: PrevalidatedCandidate[]): Record<string, number> {
   return counts;
 }
 
-test("1, 2, 5, 6 & 7. Two authoritative + three UX sources give all three UX sources round-robin slots without starvation", () => {
+test("1, 2, 5, 6 & 7. Four authoritative + three UX sources give all sources round-robin slots without starvation", () => {
   const classification = makeClassification();
   const candidates: PrevalidatedCandidate[] = [
-    // 2 auth sources x 4 each = 8 auth candidates
+    // 4 auth sources x 4 each = 16 auth candidates (12 after per-source cap of 3)
     ...[1, 2, 3, 4].map((idx) =>
       makePrevalidated({ source_id: "sec_edgar", idx, evidence_category: "authoritative" })
     ),
     ...[1, 2, 3, 4].map((idx) =>
       makePrevalidated({ source_id: "federal_register", idx, evidence_category: "authoritative" })
     ),
-    // 3 UX sources x 4 each = 12 UX candidates
+    ...[1, 2, 3, 4].map((idx) =>
+      makePrevalidated({ source_id: "openalex", idx, evidence_category: "authoritative" })
+    ),
+    ...[1, 2, 3, 4].map((idx) =>
+      makePrevalidated({ source_id: "eric", idx, evidence_category: "authoritative" })
+    ),
+    // 3 UX sources x 4 each = 12 UX candidates (9 after per-source cap of 3)
     ...[1, 2, 3, 4].map((idx) =>
       makePrevalidated({ source_id: "cfpb_complaints", idx, excerpt_kind: "structured_record" })
     ),
@@ -128,14 +135,16 @@ test("1, 2, 5, 6 & 7. Two authoritative + three UX sources give all three UX sou
 
   const authSelected = selected.filter((c) => c.evidence_category === "authoritative");
   const uxSelected = selected.filter((c) => c.evidence_category === "user_experience");
-  assert.equal(authSelected.length, CATEGORY_BASE_QUOTA);
-  assert.equal(uxSelected.length, CATEGORY_BASE_QUOTA);
+  assert.equal(authSelected.length, AUTH_BASE_QUOTA);
+  assert.equal(uxSelected.length, UX_BASE_QUOTA);
 
   const counts = countBySource(selected);
   assert.equal(counts.sec_edgar, 3);
   assert.equal(counts.federal_register, 3);
-  assert.equal(counts.cfpb_complaints, 2);
-  assert.equal(counts.se_money, 2);
+  assert.equal(counts.openalex, 2);
+  assert.equal(counts.eric, 2);
+  assert.equal(counts.cfpb_complaints, 3);
+  assert.equal(counts.se_money, 3);
   assert.equal(counts.hacker_news, 2);
   for (const count of Object.values(counts)) {
     assert.ok(count <= PER_SOURCE_EVAL_CAP);

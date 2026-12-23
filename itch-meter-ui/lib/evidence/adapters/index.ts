@@ -9,6 +9,7 @@ import { executeClinicalTrials } from "./clinicalTrials";
 import { executeEric } from "./eric";
 import { executeFederalRegister } from "./federalRegister";
 import { executeGitHubIssues } from "./githubIssues";
+import { executeGitHubRepos } from "./githubRepos";
 import { executeHackerNews } from "./hackerNews";
 import {
   AdapterExecutionError,
@@ -18,6 +19,7 @@ import { executeOpenAlex } from "./openAlex";
 import { executePubMed } from "./pubmed";
 import { executeSecEdgar } from "./secEdgar";
 import { executeStackExchange } from "./stackExchange";
+import { executeWebSearch } from "./webSearch";
 
 const STACK_EXCHANGE_SITES: Record<string, string> = {
   se_money: "money",
@@ -58,9 +60,20 @@ function sanitizeAuditText(text: string): string {
     .slice(0, 140);
 }
 
+const REVIEW_QUERY_PRIORITY_RE =
+  /\b(reddit|review|reviews|forum|g2|trustpilot|capterra|hacker\s*news)\b/i;
+
+function prioritizeReviewComplaints(complaints: string[]): string[] {
+  const deduped = deduplicateQueries(complaints);
+  const reviewFirst = deduped.filter((q) => REVIEW_QUERY_PRIORITY_RE.test(q));
+  const others = deduped.filter((q) => !REVIEW_QUERY_PRIORITY_RE.test(q));
+  return [...reviewFirst, ...others];
+}
+
 async function runSourceAdapter(
   source: SourceDefinition,
-  queries: string[]
+  queries: string[],
+  classification: DomainClassification
 ): Promise<AdapterExecutionResult> {
   if (queries.length === 0) {
     return { candidates: [], executed_queries: [], partial_errors: [] };
@@ -91,11 +104,82 @@ async function runSourceAdapter(
       return executeEric(source, queries);
     case "hacker_news":
       return executeHackerNews(source, queries);
+    case "github_repos":
+      return executeGitHubRepos(source, queries);
     case "github_issues":
       return executeGitHubIssues(source, queries);
+    case "web_search": {
+      const complaintQueries = prioritizeReviewComplaints(
+        classification.search_queries.complaints ?? []
+      );
+      return executeWebSearch(source, queries, { complaintQueries });
+    }
     default:
       return { candidates: [], executed_queries: [], partial_errors: [] };
   }
+}
+
+function selectQueriesForSource(
+  source: SourceDefinition,
+  classification: DomainClassification
+): string[] {
+  const {
+    authoritative = [],
+    user_experience = [],
+    direct = [],
+    adjacent = [],
+    complaints = [],
+  } = classification.search_queries;
+
+  if (source.id === "web_search") {
+    const orderedComplaints = prioritizeReviewComplaints(complaints);
+    const solutionSlice = deduplicateQueries([
+      ...direct.slice(0, 1),
+      ...adjacent.slice(0, 1),
+      ...direct,
+      ...adjacent,
+    ]).slice(0, 2);
+    const expanded = deduplicateQueries([
+      ...solutionSlice,
+      ...orderedComplaints.slice(0, 2),
+      ...direct,
+      ...adjacent,
+    ]);
+    return expanded.length > 0
+      ? expanded
+      : deduplicateQueries([...user_experience, ...authoritative]).slice(0, 3);
+  }
+
+  if (source.id === "github_repos") {
+    const repoQueries = deduplicateQueries([...direct, ...adjacent]);
+    return repoQueries.length > 0
+      ? repoQueries
+      : deduplicateQueries(user_experience).slice(0, 2);
+  }
+
+  if (source.id === "hacker_news") {
+    const hnComplaints = complaints.filter(
+      (q) => !/\breddit\b/i.test(q) && !/\bOR\b/.test(q)
+    );
+    const hnQueries = deduplicateQueries([
+      ...hnComplaints,
+      ...user_experience,
+      ...direct,
+    ]);
+    return hnQueries.length > 0
+      ? hnQueries
+      : deduplicateQueries(authoritative).slice(0, 2);
+  }
+
+  const categoryQueries =
+    source.evidence_category === "authoritative"
+      ? authoritative
+      : user_experience;
+
+  const dedupCategory = deduplicateQueries(categoryQueries);
+  return dedupCategory.length > 0
+    ? dedupCategory
+    : deduplicateQueries([...authoritative, ...user_experience]).slice(0, 2);
 }
 
 export async function retrieveCandidatesFromSources(
@@ -104,22 +188,10 @@ export async function retrieveCandidatesFromSources(
 ): Promise<{ candidates: RawCandidate[]; auditEntries: SearchAuditEntry[] }> {
   const results = await Promise.all(
     sources.map(async (source) => {
-      const categoryQueries =
-        source.evidence_category === "authoritative"
-          ? classification.search_queries.authoritative
-          : classification.search_queries.user_experience;
-
-      const dedupCategory = deduplicateQueries(categoryQueries);
-      const queries =
-        dedupCategory.length > 0
-          ? dedupCategory
-          : deduplicateQueries([
-              ...classification.search_queries.authoritative,
-              ...classification.search_queries.user_experience,
-            ]).slice(0, 2);
+      const queries = selectQueriesForSource(source, classification);
 
       try {
-        const result = await runSourceAdapter(source, queries);
+        const result = await runSourceAdapter(source, queries, classification);
         const sanitizedPartial = result.partial_errors.map(sanitizeAuditText);
         const limitations =
           sanitizedPartial.length > 0
