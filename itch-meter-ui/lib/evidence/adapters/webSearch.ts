@@ -10,6 +10,8 @@ import {
 
 const EXA_SEARCH_URL = "https://api.exa.ai/search";
 const TAVILY_SEARCH_URL = "https://api.tavily.com/search";
+const JINA_READER_PREFIX = "https://r.jina.ai/";
+export const DEFAULT_JINA_TIMEOUT_MS = 4500;
 
 const ALWAYS_COMMUNITY_HOSTS = ["reddit.com", "news.ycombinator.com"];
 const REVIEW_PATH_HOSTS = [
@@ -207,14 +209,21 @@ export async function executeWebSearch(
   );
 
   if (rawComplaints.length > 0) {
-    // Guarantee room for up to 2 complaint/review queries alongside up to 2 solution queries
-    const solutionCap = Math.max(1, 4 - Math.min(2, rawComplaints.length));
-    for (const q of solutionOnlyQueries.slice(0, solutionCap)) {
-      pushQuery(q, "solution");
-    }
-    for (const q of rawComplaints.slice(0, 2)) {
-      if (dispatched.length >= 4) break;
-      pushQuery(q, "complaints");
+    // When solution queries exist, balance up to 2 solution + 2 complaint queries;
+    // when running a complaint-only sweep (Pass 2), allow up to 3 targeted product queries.
+    if (solutionOnlyQueries.length === 0) {
+      for (const q of rawComplaints.slice(0, 3)) {
+        pushQuery(q, "complaints");
+      }
+    } else {
+      const solutionCap = Math.max(1, 4 - Math.min(2, rawComplaints.length));
+      for (const q of solutionOnlyQueries.slice(0, solutionCap)) {
+        pushQuery(q, "solution");
+      }
+      for (const q of rawComplaints.slice(0, 2)) {
+        if (dispatched.length >= 4) break;
+        pushQuery(q, "complaints");
+      }
     }
   } else {
     for (const q of queries.slice(0, 4)) {
@@ -298,4 +307,188 @@ export async function executeWebSearch(
     executed_queries: dispatched,
     partial_errors: errors,
   };
+}
+
+/**
+ * Generates targeted Pass 2 user-complaint / review queries for 1-3 named products
+ * discovered in Pass 1 when initial UX evidence is absent or thin.
+ */
+export function buildPass2ComplaintQueries(productNames: string[]): string[] {
+  const queries: string[] = [];
+  const seen = new Set<string>();
+
+  for (const rawName of productNames) {
+    const cleaned = rawName
+      .replace(/["'`]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!cleaned || cleaned.length < 2) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    queries.push(`"${cleaned}" review OR frustrating OR alternative reddit`);
+    if (queries.length >= 3) break;
+  }
+
+  return queries;
+}
+
+const JINA_BLOCKWALL_PATTERN =
+  /\b(just a moment|enable javascript|access denied|checking your browser|captcha|cloudflare)\b/i;
+
+/**
+ * Strips Jina Reader metadata headers and markdown link noise into clean readable prose.
+ */
+export function cleanJinaReaderMarkdown(rawMarkdown: string): string {
+  const lines = rawMarkdown
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .filter((line) => !/^(?:Title|URL Source|Published Time|Markdown Content):/i.test(line.trim()));
+
+  const joined = lines
+    .join(" ")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/[#>*_`~|]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  return joined;
+}
+
+/**
+ * Fetches clean page text via free Jina Reader (`https://r.jina.ai/<url>`) with
+ * a strict timeout and silent failure fallback (returns null on error/timeout/wall).
+ */
+export async function fetchJinaReaderExcerpt(
+  targetUrl: string,
+  timeoutMs = DEFAULT_JINA_TIMEOUT_MS
+): Promise<string | null> {
+  const trimmed = targetUrl.trim();
+  if (!/^https?:\/\//i.test(trimmed) || trimmed.startsWith(JINA_READER_PREFIX)) {
+    return null;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const resp = await fetch(`${JINA_READER_PREFIX}${trimmed}`, {
+      method: "GET",
+      headers: {
+        Accept: "text/plain, text/markdown;q=0.9",
+        "X-Return-Format": "markdown",
+        "User-Agent": "PS-Itch-Meter/1.0 (+https://github.com/PAVITRASR/PS-ITCH-METER)",
+      },
+      signal: controller.signal,
+    });
+    if (!resp.ok) {
+      return null;
+    }
+    const rawText = await resp.text();
+    const cleaned = cleanJinaReaderMarkdown(rawText);
+    if (cleaned.length < 60 || JINA_BLOCKWALL_PATTERN.test(cleaned.slice(0, 300))) {
+      return null;
+    }
+    return truncateExcerpt(cleaned, 700);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Enriches the top 2-3 highest-signal unique `web_search` candidates whose snippets
+ * are thin (< 220 chars or metadata_only) using Jina Reader, falling back safely
+ * to original candidates whenever any URL fails or times out.
+ */
+export async function enrichThinCandidatesWithJinaReader<T extends RawCandidate>(
+  candidates: T[],
+  options?: {
+    maxCandidates?: number;
+    timeoutMs?: number;
+    minSnippetLength?: number;
+  }
+): Promise<T[]> {
+  const maxCandidates = options?.maxCandidates ?? 3;
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_JINA_TIMEOUT_MS;
+  const minSnippetLength = options?.minSnippetLength ?? 220;
+  if (candidates.length === 0 || maxCandidates <= 0) return candidates;
+
+  const isGithubCandidateUrl = (url: string) => {
+    try {
+      const h = new URL(url).hostname.toLowerCase();
+      return h === "github.com" || h === "www.github.com" || h === "gist.github.com";
+    } catch {
+      return false;
+    }
+  };
+
+  // Pick top unique web_search candidates needing richer text, prioritizing
+  // non-GitHub community/product pages over GitHub mirrors.
+  const eligibleIndices = candidates
+    .map((c, idx) => ({ c, idx }))
+    .filter(
+      ({ c }) =>
+        c.source_id === "web_search" &&
+        (c.excerpt_kind === "metadata_only" ||
+          c.excerpt.trim().length < minSnippetLength)
+    )
+    .sort((a, b) => {
+      const aCommunity = a.c.metadata?.web_role === "community_review" ? 1 : 0;
+      const bCommunity = b.c.metadata?.web_role === "community_review" ? 1 : 0;
+      if (aCommunity !== bCommunity) return bCommunity - aCommunity;
+      const aNonGh = isGithubCandidateUrl(a.c.url) ? 0 : 1;
+      const bNonGh = isGithubCandidateUrl(b.c.url) ? 0 : 1;
+      if (aNonGh !== bNonGh) return bNonGh - aNonGh;
+      return a.idx - b.idx;
+    });
+
+  const targetIndices: number[] = [];
+  const seenUrls = new Set<string>();
+  for (const { c, idx } of eligibleIndices) {
+    const key = c.url.trim().toLowerCase();
+    if (!key || seenUrls.has(key)) continue;
+    seenUrls.add(key);
+    targetIndices.push(idx);
+    if (targetIndices.length >= maxCandidates) break;
+  }
+
+  if (targetIndices.length === 0) {
+    return candidates;
+  }
+
+  const enrichedResults = await Promise.all(
+    targetIndices.map(async (idx) => {
+      const text = await fetchJinaReaderExcerpt(candidates[idx].url, timeoutMs);
+      return { idx, text };
+    })
+  );
+
+  const byIndex = new Map<number, string>();
+  for (const entry of enrichedResults) {
+    if (entry.text) {
+      byIndex.set(entry.idx, entry.text);
+    }
+  }
+  if (byIndex.size === 0) {
+    return candidates;
+  }
+
+  return candidates.map((c, idx) => {
+    const jinaText = byIndex.get(idx);
+    if (!jinaText) return c;
+    return {
+      ...c,
+      excerpt: jinaText,
+      excerpt_kind: "source_body" as const,
+      content_limitation: null,
+      metadata: {
+        ...c.metadata,
+        jina_enriched: true,
+      },
+    };
+  });
 }

@@ -1,6 +1,12 @@
 import { retrieveCandidatesFromSources } from "./adapters";
 import { DEFAULT_FETCH_TIMEOUT_MS } from "./adapters/http";
+import {
+  buildPass2ComplaintQueries,
+  enrichThinCandidatesWithJinaReader,
+  executeWebSearch,
+} from "./adapters/webSearch";
 import { classifyProblemStatement } from "./classifier";
+import { getSourceById } from "./registry";
 import { computeUxItchScore } from "./scoring";
 import { selectSourcesWithCoverage } from "./selector";
 import type {
@@ -10,14 +16,20 @@ import type {
   ExistingSolutionItem,
   GapVerdict,
   PipelineDiagnostics,
+  RawCandidate,
   RejectedCandidateSummary,
   SearchAuditEntry,
   SourceCoverageSummary,
+  SourceDefinition,
   UnmetPainItem,
+  ValidatedEvidence,
 } from "./types";
 import {
+  canonicalizeUrl,
   hasSufficientUxGapSignal,
   prevalidateCandidates,
+  sanitizeGapExplanation,
+  stripInternalCandidateIndices,
   validateAndSynthesizeEvidence,
 } from "./validator";
 
@@ -25,6 +37,11 @@ export type AnalyzerDependencies = {
   classify?: typeof classifyProblemStatement;
   selectSources?: typeof selectSourcesWithCoverage;
   retrieveCandidates?: typeof retrieveCandidatesFromSources;
+  enrichCandidates?: typeof enrichThinCandidatesWithJinaReader;
+  runPass2Search?: (
+    source: SourceDefinition,
+    complaintQueries: string[]
+  ) => ReturnType<typeof executeWebSearch>;
   validateAndSynthesize?: (
     ...args: Parameters<typeof validateAndSynthesizeEvidence>
   ) => Promise<
@@ -53,6 +70,120 @@ export function sanitizeErrorReason(rawError: string | undefined): string {
   }
 
   return cleaned.slice(0, 140) || "Source fetch failed";
+}
+
+const GENERIC_SOLUTION_NAMES = new Set([
+  "unknown",
+  "none",
+  "n/a",
+  "na",
+  "null",
+  "github",
+  "home",
+  "pricing",
+  "features",
+  "documentation",
+  "docs",
+  "blog",
+]);
+
+function extractCleanProductName(c: ValidatedEvidence): string | null {
+  if (typeof c.metadata?.repo_name === "string" && c.metadata.repo_name.trim()) {
+    const rawRepo = c.metadata.repo_name.trim();
+    const shortRepo = rawRepo.includes("/") ? rawRepo.split("/")[1] : rawRepo;
+    if (shortRepo && shortRepo.length >= 2) return shortRepo;
+  }
+  const stripped = c.title
+    .replace(/\s*\([^)]*\)\s*$/, "")
+    .split(/\s+[—–|:]\s+|\s+-\s+/)[0]
+    .trim();
+  if (!stripped || GENERIC_SOLUTION_NAMES.has(stripped.toLowerCase())) {
+    return null;
+  }
+  const words = stripped.split(/\s+/);
+  return words.slice(0, 5).join(" ");
+}
+
+type ValidationStepResult = Awaited<
+  ReturnType<NonNullable<AnalyzerDependencies["validateAndSynthesize"]>>
+>;
+
+function extractPass2SolutionNames(
+  validated: ValidationStepResult
+): string[] {
+  const names: string[] = [];
+  const seen = new Set<string>();
+  const pushName = (raw: string | null | undefined) => {
+    const clean = raw?.trim();
+    if (!clean || clean.length < 2) return;
+    const key = clean.toLowerCase();
+    if (GENERIC_SOLUTION_NAMES.has(key) || seen.has(key)) return;
+    seen.add(key);
+    names.push(clean);
+  };
+
+  const priorArtItems = validated.accepted.filter(
+    (c) =>
+      c.source_id === "github_repos" ||
+      (c.source_id === "web_search" && c.metadata?.web_role !== "community_review")
+  );
+  const priorArtUrlKeys = new Set<string>();
+  for (const item of priorArtItems) {
+    priorArtUrlKeys.add(item.url.toLowerCase());
+    const canon = canonicalizeUrl(item.url);
+    if (canon) priorArtUrlKeys.add(canon.toLowerCase());
+  }
+
+  for (const sol of validated.existingSolutionItems ?? []) {
+    const matchesPriorArt = sol.source_urls.some((u) => {
+      const canon = canonicalizeUrl(u);
+      return (
+        priorArtUrlKeys.has(u.toLowerCase()) ||
+        (canon ? priorArtUrlKeys.has(canon.toLowerCase()) : false)
+      );
+    });
+    if (matchesPriorArt) {
+      pushName(sol.name);
+      if (names.length >= 3) return names;
+    }
+  }
+
+  for (const item of priorArtItems) {
+    pushName(extractCleanProductName(item));
+    if (names.length >= 3) return names;
+  }
+
+  return names;
+}
+
+function mergeSolutionItems(
+  base: ExistingSolutionItem[],
+  extra: ExistingSolutionItem[]
+): ExistingSolutionItem[] {
+  const out: ExistingSolutionItem[] = [];
+  const seen = new Set<string>();
+  for (const item of [...base, ...extra]) {
+    const key = item.name.trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
+
+function mergeUnmetPainItems(
+  base: UnmetPainItem[],
+  extra: UnmetPainItem[]
+): UnmetPainItem[] {
+  const out: UnmetPainItem[] = [];
+  const seen = new Set<string>();
+  for (const item of [...base, ...extra]) {
+    const key = item.theme.trim().toLowerCase();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
 }
 
 function buildDiagnostics(
@@ -258,19 +389,244 @@ export async function analyzeProblemStatement(
     };
   }
 
-  const validated = await validateFn(
+  const deepEnrichEnabled =
+    !deps?.validateAndSynthesize || Boolean(deps?.enrichCandidates);
+  const enrichFn =
+    deps?.enrichCandidates ?? enrichThinCandidatesWithJinaReader;
+  const enrichedPrevalidated = deepEnrichEnabled
+    ? await enrichFn(prevalidated, { maxCandidates: 3 })
+    : prevalidated;
+
+  let validated: ValidationStepResult = await validateFn(
     statement,
     classification,
-    prevalidated,
+    enrichedPrevalidated,
     postStructuralAudit,
     structuralRejected
   );
+
+  // Targeted Pass 2 deep-research complaint sweep:
+  // If Pass 1 produced < 2 accepted UX items yet discovered 1-3 concrete products/repos,
+  // run a focused review/complaint web_search for those product names and merge UX findings.
+  const pass1UxCount = validated.accepted.filter(
+    (e) => e.evidence_category === "user_experience"
+  ).length;
+  const deepPass2Enabled =
+    !deps?.validateAndSynthesize || Boolean(deps?.runPass2Search);
+  const webSearchSource =
+    selectedSources.find((s) => s.id === "web_search") ??
+    getSourceById("web_search");
+  const webSearchAvailable = Boolean(
+    process.env.EXA_API_KEY?.trim() ||
+      process.env.TAVILY_API_KEY?.trim() ||
+      deps?.runPass2Search
+  );
+
+  if (
+    deepPass2Enabled &&
+    pass1UxCount < 2 &&
+    webSearchSource?.enabled &&
+    webSearchAvailable
+  ) {
+    const solutionNames = extractPass2SolutionNames(validated);
+    const pass2Queries = buildPass2ComplaintQueries(solutionNames);
+    if (pass2Queries.length > 0) {
+      try {
+        const pass2Exec = await (deps?.runPass2Search
+          ? deps.runPass2Search(webSearchSource, pass2Queries)
+          : executeWebSearch(webSearchSource, [], {
+              complaintQueries: pass2Queries,
+            }));
+
+        const pass1SeenUrls = new Set<string>();
+        for (const item of prevalidated) {
+          pass1SeenUrls.add(item.canonical_url);
+        }
+        for (const r of structuralRejected) {
+          const canon = canonicalizeUrl(r.url);
+          if (canon) pass1SeenUrls.add(canon);
+        }
+
+        const freshPass2Raw: RawCandidate[] = [];
+        const dupPass2Rejected: RejectedCandidateSummary[] = [];
+        for (const cand of pass2Exec.candidates) {
+          const canon = canonicalizeUrl(cand.url);
+          if (canon && pass1SeenUrls.has(canon)) {
+            dupPass2Rejected.push({
+              source_id: cand.source_id,
+              title: cand.title,
+              url: cand.url,
+              reason: "Duplicate source item (already retrieved in Pass 1)",
+            });
+          } else {
+            if (canon) pass1SeenUrls.add(canon);
+            freshPass2Raw.push(cand);
+          }
+        }
+
+        const pass2InitialAudit: SearchAuditEntry[] = [
+          {
+            source_id: webSearchSource.id,
+            source_name: webSearchSource.name,
+            evidence_category: webSearchSource.evidence_category,
+            queries_executed: pass2Exec.executed_queries,
+            raw_count: pass2Exec.candidates.length,
+            accepted_count: 0,
+            rejected_count: dupPass2Rejected.length,
+            limitations: webSearchSource.technical_limitations,
+          },
+        ];
+
+        const pass2Pre = prevalidateCandidates(
+          freshPass2Raw,
+          [webSearchSource],
+          pass2InitialAudit
+        );
+        const pass2Enriched = deepEnrichEnabled
+          ? await enrichFn(pass2Pre.prevalidated, { maxCandidates: 3 })
+          : pass2Pre.prevalidated;
+
+        let pass2Validated: ValidationStepResult | null = null;
+        if (pass2Enriched.length > 0) {
+          pass2Validated = await validateFn(
+            statement,
+            classification,
+            pass2Enriched,
+            pass2Pre.auditEntries,
+            []
+          );
+        }
+
+        const pass2FinalAudit =
+          pass2Validated?.auditEntries[0] ?? pass2Pre.auditEntries[0];
+
+        const mergedAudits = validated.auditEntries.map((entry) => ({
+          ...entry,
+        }));
+        const existingWebAudit = mergedAudits.find(
+          (a) => a.source_id === webSearchSource.id
+        );
+        if (existingWebAudit) {
+          const seenQ = new Set(
+            existingWebAudit.queries_executed.map((q) => q.toLowerCase())
+          );
+          const extraQueries = pass2FinalAudit.queries_executed.filter((q) => {
+            const k = q.toLowerCase();
+            if (seenQ.has(k)) return false;
+            seenQ.add(k);
+            return true;
+          });
+          existingWebAudit.queries_executed = [
+            ...existingWebAudit.queries_executed,
+            ...extraQueries,
+          ];
+          existingWebAudit.raw_count += pass2FinalAudit.raw_count;
+          existingWebAudit.accepted_count += pass2FinalAudit.accepted_count;
+          existingWebAudit.rejected_count += pass2FinalAudit.rejected_count;
+          if (pass2FinalAudit.skipped_count) {
+            existingWebAudit.skipped_count =
+              (existingWebAudit.skipped_count ?? 0) +
+              pass2FinalAudit.skipped_count;
+          }
+          if (pass2Exec.partial_errors.length > 0) {
+            existingWebAudit.limitations = `${existingWebAudit.limitations} [Pass 2: ${pass2Exec.partial_errors.join("; ")}]`;
+          }
+        } else {
+          mergedAudits.push(pass2FinalAudit);
+        }
+
+        const mergedAccepted = [
+          ...validated.accepted,
+          ...(pass2Validated?.accepted ?? []),
+        ];
+        const mergedRejected = [
+          ...validated.rejected,
+          ...dupPass2Rejected,
+          ...pass2Pre.rejected,
+          ...(pass2Validated?.rejected ?? []),
+        ];
+        const mergedSolutionItems = mergeSolutionItems(
+          validated.existingSolutionItems ?? [],
+          pass2Validated?.existingSolutionItems ?? []
+        );
+        const mergedPainItems = mergeUnmetPainItems(
+          validated.unmetPainItems ?? [],
+          pass2Validated?.unmetPainItems ?? []
+        );
+
+        const pass2AddedUx = (pass2Validated?.accepted ?? []).some(
+          (e) => e.evidence_category === "user_experience"
+        );
+        const mergedUxCount = mergedAccepted.filter(
+          (e) => e.evidence_category === "user_experience"
+        ).length;
+
+        const chosenVerdict: GapVerdict = pass2AddedUx
+          ? pass2Validated!.gapVerdict
+          : validated.gapVerdict;
+        const chosenExplanation = pass2AddedUx
+          ? pass2Validated!.gapExplanation
+          : validated.gapExplanation;
+        const mergedExistingSolutions =
+          validated.existingSolutions.toLowerCase() !== "unknown"
+            ? validated.existingSolutions
+            : pass2Validated?.existingSolutions ?? validated.existingSolutions;
+        const mergedAffectedUsers =
+          pass2AddedUx &&
+          pass2Validated?.affectedUsers &&
+          pass2Validated.affectedUsers.toLowerCase() !== "insufficient evidence"
+            ? pass2Validated.affectedUsers
+            : validated.affectedUsers;
+
+        validated = {
+          accepted: mergedAccepted,
+          rejected: mergedRejected,
+          auditEntries: mergedAudits,
+          gapVerdict: hasSufficientUxGapSignal(
+            mergedUxCount,
+            mergedPainItems.length
+          )
+            ? chosenVerdict
+            : chosenVerdict === "gap_found"
+              ? "insufficient_evidence"
+              : chosenVerdict,
+          gapExplanation: sanitizeGapExplanation(
+            chosenExplanation,
+            hasSufficientUxGapSignal(mergedUxCount, mergedPainItems.length)
+              ? chosenVerdict
+              : chosenVerdict === "gap_found"
+                ? "insufficient_evidence"
+                : chosenVerdict,
+            mergedUxCount
+          ),
+          existingSolutions: stripInternalCandidateIndices(mergedExistingSolutions),
+          affectedUsers: mergedAffectedUsers,
+          existingSolutionItems: mergedSolutionItems,
+          unmetPainItems: mergedPainItems,
+        };
+      } catch (err) {
+        const webAudit = validated.auditEntries.find(
+          (a) => a.source_id === webSearchSource.id
+        );
+        if (webAudit) {
+          const msg = sanitizeErrorReason(
+            err instanceof Error ? err.message : "Pass 2 web search failed"
+          );
+          webAudit.limitations = `${webAudit.limitations} [Pass 2 skipped: ${msg}]`;
+        }
+      }
+    }
+  }
 
   const authoritative = validated.accepted.filter(
     (e) => e.evidence_category === "authoritative"
   );
   const userExperience = validated.accepted.filter(
     (e) => e.evidence_category === "user_experience"
+  );
+  const finalTotalRawCandidates = validated.auditEntries.reduce(
+    (sum, a) => sum + a.raw_count,
+    0
   );
 
   const { score, note } = computeUxItchScore(userExperience);
@@ -284,15 +640,19 @@ export async function analyzeProblemStatement(
 
   let status: AnalysisStatus;
   let effectiveScoreNote = note;
-  let effectiveGapExplanation =
-    downgradedThinUx &&
-    !validated.gapExplanation.includes("at least 2 validated UX sources")
-      ? `${validated.gapExplanation} (Single accepted UX item lacks grounded unmet-pain themes; at least 2 validated UX sources or 1 grounded unmet-pain entry are required to confirm a market gap.)`
-      : validated.gapExplanation;
   const effectiveGapVerdict: GapVerdict =
     userExperience.length === 0 || downgradedThinUx
       ? "insufficient_evidence"
       : validated.gapVerdict;
+
+  let effectiveGapExplanation = sanitizeGapExplanation(
+    downgradedThinUx &&
+      !validated.gapExplanation.includes("at least 2 validated UX sources")
+      ? `${validated.gapExplanation} (Single accepted UX item lacks grounded unmet-pain themes; at least 2 validated UX sources or 1 grounded unmet-pain entry are required to confirm a market gap.)`
+      : validated.gapExplanation,
+    effectiveGapVerdict,
+    userExperience.length
+  );
 
   if (userExperience.length > 0) {
     status = "verified";
@@ -307,11 +667,11 @@ export async function analyzeProblemStatement(
       selection.coverage.user_experience_coverage === "none"
         ? `Not calculated — no suitable user-experience source is currently registered for ${domainLabel}. Authoritative research does not measure user frustration.`
         : `Not calculated — authoritative evidence was found, but no validated user-experience complaints matched ${domainLabel}. Missing UX evidence does not mean demand is absent.`;
-  } else if (totalRawCandidates > 0) {
+  } else if (finalTotalRawCandidates > 0) {
     status = "all_candidates_rejected";
     effectiveScoreNote =
       "Not calculated — candidate sources were retrieved, but none passed domain and problem-relevance validation.";
-    effectiveGapExplanation = `Retrieved ${totalRawCandidates} candidate(s) across ${sourcesSucceeded} source(s), but none passed domain, URL, or problem-relevance validation.`;
+    effectiveGapExplanation = `Retrieved ${finalTotalRawCandidates} candidate(s) across ${sourcesSucceeded} source(s), but none passed domain, URL, or problem-relevance validation.`;
   } else {
     status = "insufficient_evidence";
     effectiveScoreNote =

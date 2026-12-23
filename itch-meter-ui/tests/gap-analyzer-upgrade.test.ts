@@ -10,7 +10,10 @@ import {
   executeHackerNews,
 } from "../lib/evidence/adapters/hackerNews";
 import {
+  buildPass2ComplaintQueries,
+  enrichThinCandidatesWithJinaReader,
   executeWebSearch,
+  fetchJinaReaderExcerpt,
   isCommunityOrReviewUrl,
 } from "../lib/evidence/adapters/webSearch";
 import { analyzeProblemStatement } from "../lib/evidence/analyzer";
@@ -20,15 +23,22 @@ import {
 } from "../lib/evidence/classifier";
 import { getSourceById } from "../lib/evidence/registry";
 import { selectSourcesWithCoverage } from "../lib/evidence/selector";
-import type { DomainClassification, SearchAuditEntry } from "../lib/evidence/types";
+import type {
+  DomainClassification,
+  RawCandidate,
+  SearchAuditEntry,
+} from "../lib/evidence/types";
 import {
   AUTH_BASE_QUOTA,
   GITHUB_REPOS_CAP_WITH_WEB,
   GLOBAL_EVAL_CAP,
   UX_BASE_QUOTA,
   WEB_SEARCH_EVAL_CAP,
+  hasMetadataOnlyPopulationMismatch,
   prevalidateCandidates,
+  sanitizeGapExplanation,
   selectBalancedEvalCandidates,
+  stripInternalCandidateIndices,
   validateAndSynthesizeEvidence,
 } from "../lib/evidence/validator";
 
@@ -1293,5 +1303,611 @@ test("12. compactHackerNewsQuery strips complaint/tool filler words and executeH
     ]);
   } finally {
     globalThis.fetch = origFetch;
+  }
+});
+
+test("13. web_search is always reserved on healthcare alongside pubmed/clinical_trials/openalex and outranks openalex globally", () => {
+  const origExa = process.env.EXA_API_KEY;
+  const origTavily = process.env.TAVILY_API_KEY;
+  process.env.EXA_API_KEY = "test-exa-key";
+  delete process.env.TAVILY_API_KEY;
+
+  try {
+    for (const domain of ["healthcare", "education", "finance"] as const) {
+      const cls = makeClassification({
+        domain,
+        domain_label: domain[0].toUpperCase() + domain.slice(1),
+        subdomain: domain === "healthcare" ? "patient_experience" : "general",
+        geographic_context: "US",
+        search_queries: {
+          authoritative: ["elderly medication adherence"],
+          user_experience: ["pill reminder confusion"],
+        },
+      });
+      const sel = selectSourcesWithCoverage(cls);
+      const selectedIds = sel.sources.map((s) => s.id);
+      assert.equal(
+        selectedIds.includes("web_search"),
+        true,
+        `web_search must be reserved on domain=${domain} whenever Exa/Tavily is configured`
+      );
+      if (domain === "healthcare") {
+        assert.equal(selectedIds.includes("pubmed"), true);
+        assert.equal(selectedIds.includes("clinical_trials"), true);
+      }
+
+      // On domains where both web_search and openalex appear, web_search must precede openalex
+      const availableAuth = sel.coverage.available_authoritative_sources.map((s) => s.id);
+      assert.ok(
+        availableAuth.indexOf("web_search") < availableAuth.indexOf("openalex"),
+        `web_search must rank ahead of openalex on domain=${domain}`
+      );
+    }
+
+    // Also verify selectBalancedEvalCandidates prioritizes web_search ahead of openalex on healthcare
+    const webSearch = getSourceById("web_search")!;
+    const openAlex = getSourceById("openalex")!;
+    const hcCls = makeClassification({
+      domain: "healthcare",
+      domain_label: "Healthcare",
+      subdomain: "patient_experience",
+      geographic_context: "global",
+      search_queries: {
+        authoritative: ["elderly medication adherence"],
+        user_experience: ["elderly pill reminder"],
+      },
+    });
+    const audit: SearchAuditEntry[] = [openAlex, webSearch].map((s) => ({
+      source_id: s.id,
+      source_name: s.name,
+      evidence_category: s.evidence_category,
+      queries_executed: ["elderly medication adherence"],
+      raw_count: 2,
+      accepted_count: 0,
+      rejected_count: 0,
+      limitations: s.technical_limitations,
+    }));
+    const { prevalidated } = prevalidateCandidates(
+      [
+        {
+          source_id: openAlex.id,
+          source_name: openAlex.name,
+          source_type: openAlex.source_type,
+          evidence_category: "authoritative",
+          credibility: "high",
+          url: "https://openalex.org/W555",
+          title: "Elderly Medication Adherence Systematic Review",
+          excerpt: "Study of elderly medication adherence reminders.",
+          excerpt_kind: "abstract",
+          published_at: "2026-01-10T00:00:00Z",
+        },
+        {
+          source_id: webSearch.id,
+          source_name: webSearch.name,
+          source_type: webSearch.source_type,
+          evidence_category: "authoritative",
+          credibility: "medium",
+          url: "https://medisafe.example.com/",
+          title: "Medisafe — Medication Reminder App",
+          excerpt: "Consumer pill reminder mobile application.",
+          excerpt_kind: "source_body",
+          published_at: "2026-02-01T00:00:00Z",
+        },
+      ],
+      [openAlex, webSearch],
+      audit
+    );
+    const { selected } = selectBalancedEvalCandidates(prevalidated, hcCls);
+    assert.equal(selected[0].source_id, "web_search");
+  } finally {
+    if (origExa === undefined) delete process.env.EXA_API_KEY;
+    else process.env.EXA_API_KEY = origExa;
+    if (origTavily === undefined) delete process.env.TAVILY_API_KEY;
+    else process.env.TAVILY_API_KEY = origTavily;
+  }
+});
+
+test("14. Pass 2 complaint sweep triggers when Pass 1 has 0 UX items and named solutions, upgrading via grounded community UX", async () => {
+  const origFetch = globalThis.fetch;
+  const origExa = process.env.EXA_API_KEY;
+  const origGroq = process.env.GROQ_API_KEY;
+  process.env.EXA_API_KEY = "test-exa-key";
+  process.env.GROQ_API_KEY = "test-groq-key";
+
+  const pass2Expected = buildPass2ComplaintQueries(["Medisafe"]);
+  assert.deepEqual(pass2Expected, [
+    '"Medisafe" review OR frustrating OR alternative reddit',
+  ]);
+
+  const seenExaQueries: string[] = [];
+  let groqCallCount = 0;
+
+  globalThis.fetch = async (input, init) => {
+    const url = getUrl(input);
+    if (url.startsWith("https://r.jina.ai/")) {
+      return new Response(
+        "Title: Medisafe Pill Reminder\nMarkdown Content: Medisafe helps patients track complex daily medication schedules with caregiver alerts and interaction warnings.",
+        { status: 200 }
+      );
+    }
+
+    if (url.includes("api.exa.ai/search")) {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { query?: string };
+      const q = body.query ?? "";
+      seenExaQueries.push(q);
+      if (q.includes("Medisafe")) {
+        return new Response(
+          JSON.stringify({
+            results: [
+              {
+                url: "https://www.reddit.com/r/eldercare/comments/abc123/medisafe_ads/",
+                title: "Medisafe app update frustration for elderly mom",
+                highlights: [
+                  "Since the paywall update my elderly mother accidentally dismisses tiny refill reminders and gets confused by full-screen ads.",
+                ],
+                publishedDate: "2026-02-15",
+              },
+              {
+                url: "https://www.trustpilot.com/review/medisafeapp.com",
+                title: "Medisafe Reviews — Trustpilot",
+                highlights: [
+                  "Elderly users complain reminders stop silently after OS updates and customer support does not respond.",
+                ],
+                publishedDate: "2026-02-10",
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          results: [
+            {
+              url: "https://medisafe.example.com/",
+              title: "Medisafe — Medication Reminder App",
+              highlights: ["Pill reminder app."],
+              publishedDate: "2026-01-20",
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+
+    if (url.includes("api.openalex.org")) {
+      // Simulate OpenAlex 429 rate-limit failure; sibling sources must continue cleanly
+      return new Response("Too Many Requests", {
+        status: 429,
+        statusText: "Too Many Requests",
+      });
+    }
+
+    if (url.includes("api.ncbi.nlm.nih.gov") || url.includes("clinicaltrials.gov") || url.includes("api.stackexchange.com")) {
+      if (url.includes("esearch")) {
+        return new Response(JSON.stringify({ esearchresult: { idlist: [] } }), { status: 200 });
+      }
+      if (url.includes("clinicaltrials.gov")) {
+        return new Response(JSON.stringify({ studies: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ items: [] }), { status: 200 });
+    }
+
+    if (url.includes("api.groq.com")) {
+      groqCallCount += 1;
+      const prompt = JSON.parse(String(init?.body ?? "{}")).messages?.[0]?.content ?? "";
+      if (prompt.includes("open-domain problem classifier")) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    domain: "healthcare",
+                    domain_label: "Healthcare",
+                    subdomain: "patient_experience",
+                    secondary_domains: [],
+                    geographic_context: "US",
+                    confidence: "high",
+                    is_ambiguous: false,
+                    clarification_questions: [],
+                    reasoning: "Elderly medication adherence reminders and caregiver coordination.",
+                    search_queries: {
+                      authoritative: ["elderly medication adherence"],
+                      user_experience: ["elderly pill reminder"],
+                      direct: ["elderly medication reminder app"],
+                      adjacent: ["smart pill dispenser adherence"],
+                      complaints: ["medication reminder app confusing review OR reddit OR frustrating"],
+                    },
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+
+      // Pass 1 validation vs Pass 2 validation
+      if (prompt.includes("medisafe.example.com")) {
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    evaluations: [
+                      {
+                        index: 0,
+                        domain_match: true,
+                        problem_relevant: true,
+                        relationship: "Commercial medication reminder app (Medisafe).",
+                        reject_reason: null,
+                      },
+                    ],
+                    gap_verdict: "insufficient_evidence",
+                    gap_explanation: "Medisafe offers reminder tracking, though UX reviews are unverified.",
+                    existing_solutions: "Medisafe",
+                    affected_users: "Elderly patients",
+                    existing_solution_items: [
+                      {
+                        name: "Medisafe",
+                        coverage: "direct",
+                        summary: "Medication reminder and caregiver alert app.",
+                        source_urls: ["https://medisafe.example.com/"],
+                      },
+                    ],
+                    unmet_pain_items: [],
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  evaluations: [
+                    {
+                      index: 0,
+                      domain_match: true,
+                      problem_relevant: true,
+                      relationship: "Caregiver Reddit thread citing paywall ads confusing elderly user.",
+                      reject_reason: null,
+                    },
+                    {
+                      index: 1,
+                      domain_match: true,
+                      problem_relevant: true,
+                      relationship: "Trustpilot complaints reporting missed reminders after OS updates.",
+                      reject_reason: null,
+                    },
+                  ],
+                  gap_verdict: "gap_found",
+                  gap_explanation: "Caregivers and elderly users report ad clutter and missed reminders on Medisafe.",
+                  existing_solutions: "Medisafe",
+                  affected_users: "Elderly patients and family caregivers",
+                  existing_solution_items: [],
+                  unmet_pain_items: [
+                    {
+                      theme: "Confusing UI ads and silent missed reminders",
+                      summary: "Elderly users accidentally dismiss reminders amidst paywall prompts.",
+                      severity: "high",
+                      source_urls: [
+                        "https://www.reddit.com/r/eldercare/comments/abc123/medisafe_ads/",
+                        "https://www.trustpilot.com/review/medisafeapp.com",
+                      ],
+                    },
+                  ],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+
+    throw new Error(`Unexpected fetch URL in Test 14: ${url}`);
+  };
+
+  try {
+    const res = await analyzeProblemStatement(
+      "Elderly patients miss complex medication schedules due to confusing mobile reminder interfaces."
+    );
+
+    assert.ok(
+      seenExaQueries.includes('"Medisafe" review OR frustrating OR alternative reddit'),
+      "Pass 2 must trigger targeted complaint search for Pass 1 product name 'Medisafe'"
+    );
+    assert.ok(groqCallCount >= 3); // classify + Pass 1 validate + Pass 2 validate
+    assert.equal(res.status, "verified");
+    assert.equal(res.user_experience_evidence.length, 2);
+    assert.equal(res.gap_verdict, "gap_found");
+    assert.equal(res.gap_exists, true);
+    assert.ok(res.itch_score !== null && res.itch_score > 0);
+    assert.equal(res.existing_solution_items?.length, 1);
+    assert.equal(res.unmet_pain_items?.length, 1);
+    // Verify diagnostics reconciliation holds across Pass 1 + Pass 2 merged audit entries
+    const totalAccRejSkip =
+      res.diagnostics.validation.accepted_authoritative_count +
+      res.diagnostics.validation.accepted_user_experience_count +
+      res.diagnostics.validation.rejected_count +
+      res.diagnostics.validation.skipped_due_to_eval_cap;
+    assert.equal(totalAccRejSkip, res.diagnostics.retrieval.total_raw_candidates);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origExa === undefined) delete process.env.EXA_API_KEY;
+    else process.env.EXA_API_KEY = origExa;
+    if (origGroq === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = origGroq;
+  }
+});
+
+test("15. Jina Reader gracefully falls back on timeout/errors while enriching valid thin snippets", async () => {
+  const webSearch = getSourceById("web_search")!;
+  const origFetch = globalThis.fetch;
+
+  globalThis.fetch = async (input, init) => {
+    const url = getUrl(input);
+    if (url === "https://r.jina.ai/https://slow-site.example.com/tool") {
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          const err = new Error("Aborted");
+          err.name = "AbortError";
+          reject(err);
+        });
+      });
+    }
+    if (url === "https://r.jina.ai/https://good-site.example.com/app") {
+      return new Response(
+        "Title: GoodSite\nURL Source: https://good-site.example.com/app\nMarkdown Content: # Overview\nThis workflow app automates complex elder-care medication schedules and caregiver pill verification without full-screen ads.",
+        { status: 200 }
+      );
+    }
+    return new Response("Forbidden", { status: 403 });
+  };
+
+  try {
+    const timedOut = await fetchJinaReaderExcerpt(
+      "https://slow-site.example.com/tool",
+      20
+    );
+    assert.equal(timedOut, null);
+
+    const inputCandidates: RawCandidate[] = [
+      {
+        source_id: webSearch.id,
+        source_name: webSearch.name,
+        source_type: webSearch.source_type,
+        evidence_category: "authoritative" as const,
+        credibility: "medium" as const,
+        url: "https://slow-site.example.com/tool",
+        title: "Slow Site Tool",
+        excerpt: "Short original snippet retained on timeout.",
+        excerpt_kind: "source_body" as const,
+        published_at: "2026-02-01T00:00:00Z",
+        metadata: { web_role: "web_page" },
+      },
+      {
+        source_id: webSearch.id,
+        source_name: webSearch.name,
+        source_type: webSearch.source_type,
+        evidence_category: "authoritative" as const,
+        credibility: "medium" as const,
+        url: "https://good-site.example.com/app",
+        title: "GoodSite Tool",
+        excerpt: "Tiny snippet.",
+        excerpt_kind: "source_body" as const,
+        published_at: "2026-02-01T00:00:00Z",
+        metadata: { web_role: "web_page" },
+      },
+    ];
+
+    const enriched = await enrichThinCandidatesWithJinaReader(inputCandidates, {
+      maxCandidates: 2,
+      timeoutMs: 25,
+    });
+    assert.equal(
+      enriched[0].excerpt,
+      "Short original snippet retained on timeout.",
+      "Timed-out URL must fall back gracefully to original excerpt"
+    );
+    assert.match(enriched[1].excerpt, /automates complex elder-care medication schedules/);
+    assert.equal(enriched[1].metadata?.jina_enriched, true);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("16. validator strips leaked #N indices, rejects metadata-only cohort mismatch, aligns prose, and decodes HTML entities", async () => {
+  assert.equal(
+    stripInternalCandidateIndices("Tools (#3, #8) show demand [2] via candidate #4 and index 5, 6."),
+    "Tools show demand via and."
+      .replace("via and.", "via and.")
+  );
+  const cleanedLeak = stripInternalCandidateIndices(
+    "Medisafe (#3) and PubMed (#8) discuss medication tracking, while indices 1, 2 show gaps."
+  );
+  assert.doesNotMatch(cleanedLeak, /#\d+|indices?\s+\d+|\[\d+\]/i);
+
+  const sanitizedAuthProse = sanitizeGapExplanation(
+    "Accepted user-experience evidence on product blog #3 confirms a market gap.",
+    "insufficient_evidence",
+    0
+  );
+  assert.doesNotMatch(
+    sanitizedAuthProse,
+    /#3|user-experience evidence|confirms a market gap/i
+  );
+  assert.match(sanitizedAuthProse, /^Insufficient validated UX evidence/);
+
+  const pubmed = getSourceById("pubmed")!;
+  const webSearch = getSourceById("web_search")!;
+  const cls = makeClassification({
+    domain: "healthcare",
+    domain_label: "Healthcare",
+    subdomain: "patient_experience",
+    geographic_context: "US",
+  });
+
+  // Verify population mismatch guard deterministically rejects metadata-only pediatric study for elderly adherence
+  assert.equal(
+    hasMetadataOnlyPopulationMismatch(
+      "Elderly medication adherence challenges in US home care",
+      {
+        excerpt_kind: "metadata_only",
+        title: "Pediatric Asthma Inhaler Compliance Study",
+      }
+    ),
+    true
+  );
+  assert.equal(
+    hasMetadataOnlyPopulationMismatch(
+      "Elderly medication adherence challenges in US home care",
+      {
+        excerpt_kind: "metadata_only",
+        title: "Elderly Medication Adherence Study",
+      }
+    ),
+    false
+  );
+
+  const audit: SearchAuditEntry[] = [pubmed, webSearch].map((s) => ({
+    source_id: s.id,
+    source_name: s.name,
+    evidence_category: s.evidence_category,
+    queries_executed: ["elderly medication adherence"],
+    raw_count: 1,
+    accepted_count: 0,
+    rejected_count: 0,
+    limitations: s.technical_limitations,
+  }));
+
+  const pre = prevalidateCandidates(
+    [
+      {
+        source_id: pubmed.id,
+        source_name: pubmed.name,
+        source_type: pubmed.source_type,
+        evidence_category: "authoritative",
+        credibility: "high",
+        url: "https://pubmed.ncbi.nlm.nih.gov/555666/",
+        title: "Pediatric Asthma &amp; &apos;Spacer&apos; Compliance Trial",
+        excerpt: "Metadata-only PubMed bibliographic record. No abstract returned.",
+        excerpt_kind: "metadata_only",
+        published_at: "2025-11-01T00:00:00Z",
+        metadata: { native_id: "555666" },
+      },
+      {
+        source_id: webSearch.id,
+        source_name: webSearch.name,
+        source_type: webSearch.source_type,
+        evidence_category: "authoritative",
+        credibility: "medium",
+        url: "https://caregiverblog.example.com/guide",
+        title: "Caregiver&apos;s Guide &amp; &quot;PillBox&quot; Overview",
+        excerpt: "Detailed overview of commercial elder-care pill dispensers and adherence apps.",
+        excerpt_kind: "source_body",
+        published_at: "2026-01-15T00:00:00Z",
+      },
+    ],
+    [pubmed, webSearch],
+    audit
+  );
+
+  // HTML entities decoded in displayed candidate titles
+  assert.equal(pre.prevalidated[0].title, "Pediatric Asthma & 'Spacer' Compliance Trial");
+  assert.equal(pre.prevalidated[1].title, 'Caregiver\'s Guide & "PillBox" Overview');
+
+  const origFetch = globalThis.fetch;
+  const origKey = process.env.GROQ_API_KEY;
+  process.env.GROQ_API_KEY = "test-groq-key";
+  globalThis.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                evaluations: [
+                  {
+                    // Even if LLM erroneously accepts the metadata-only pediatric paper, code must reject it
+                    index: 0,
+                    domain_match: true,
+                    problem_relevant: true,
+                    relationship: "Mentions compliance.",
+                    reject_reason: null,
+                  },
+                  {
+                    index: 1,
+                    domain_match: true,
+                    problem_relevant: true,
+                    relationship: "Overview of commercial pill dispenser tools.",
+                    reject_reason: null,
+                  },
+                ],
+                gap_verdict: "gap_found",
+                gap_explanation:
+                  "Blog #1 provides user-experience evidence confirming a market gap in PillBox (#0).",
+                existing_solutions: "PillBox (#1)",
+                affected_users: "Elderly patients",
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200 }
+    );
+
+  try {
+    const validated = await validateAndSynthesizeEvidence(
+      "Elderly patients struggle with complex daily medication adherence at home.",
+      cls,
+      pre.prevalidated,
+      pre.auditEntries,
+      pre.rejected
+    );
+
+    assert.equal(validated.accepted.length, 1);
+    assert.equal(validated.accepted[0].source_id, "web_search");
+    assert.equal(validated.rejected.some((r) => r.url.includes("555666")), true);
+    assert.equal(validated.gapVerdict, "insufficient_evidence");
+    assert.doesNotMatch(
+      validated.gapExplanation,
+      /#\d+|provides\s+authoritative\/web context\s+confirming|confirms a market gap/i
+    );
+    assert.doesNotMatch(validated.gapExplanation, /provides\s+user-experience/i);
+    assert.match(validated.gapExplanation, /Authoritative context only/i);
+    assert.ok(
+      validated.gapExplanation.includes(
+        "no validated user-experience evidence is available to confirm user frustration or a market gap."
+      )
+    );
+    // Re-running sanitizeGapExplanation (as analyzer.ts does) must preserve the exact disclaimer wording
+    const reSanitized = sanitizeGapExplanation(
+      validated.gapExplanation,
+      validated.gapVerdict,
+      0
+    );
+    assert.ok(
+      reSanitized.includes(
+        "(Authoritative context only; no validated user-experience evidence is available to confirm user frustration or a market gap.)"
+      ),
+      "Re-sanitizing authoritative-only gap explanation must not rewrite the disclaimer"
+    );
+    assert.doesNotMatch(reSanitized, /no authoritative\/web context is available/i);
+    assert.doesNotMatch(validated.existingSolutions, /#\d+/);
+    assert.equal(validated.existingSolutions, "PillBox");
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origKey === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = origKey;
   }
 });

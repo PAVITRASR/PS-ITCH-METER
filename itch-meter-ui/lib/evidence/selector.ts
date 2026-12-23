@@ -136,8 +136,8 @@ function rankSource(
   } else if (isCrossDomainFallback) {
     matchKind = isPrimary ? "primary" : isSecondary ? "secondary" : "fallback";
     score += isPrimary ? 8 : isSecondary ? 6 : 4;
-    // For product/tool-focused technology queries, prefer live web_search ahead of OpenAlex
-    if (classification.domain === "technology" && source.id === "web_search") {
+    // Always rank live web_search ahead of OpenAlex across all domains when configured
+    if (source.id === "web_search") {
       score += 4;
     }
   }
@@ -186,44 +186,79 @@ function selectBalancedForCategory(
   );
   const fallbackPool = pool.filter((r) => r.isFallback);
 
+  // Reserve 1 authoritative slot for live web_search whenever configured across ALL domains
+  // so OpenAlex or domain scholarly sources cannot displace live product/market web results.
+  const reservedWebSearch =
+    category === "authoritative"
+      ? pool.find((r) => r.source.id === "web_search")
+      : undefined;
+  const effectiveMaxBeforeReserve =
+    reservedWebSearch && maxSlots > 1 ? maxSlots - 1 : maxSlots;
+
   const chosen: RankedSource[] = [];
   const chosenIds = new Set<string>();
 
-  const add = (item: RankedSource | undefined) => {
-    if (item && !chosenIds.has(item.source.id) && chosen.length < maxSlots) {
+  const addWithLimit = (
+    item: RankedSource | undefined,
+    limit = maxSlots
+  ) => {
+    if (item && !chosenIds.has(item.source.id) && chosen.length < limit) {
       chosenIds.add(item.source.id);
       chosen.push(item);
     }
   };
 
+  if (reservedWebSearch && maxSlots === 1) {
+    addWithLimit(reservedWebSearch, maxSlots);
+    return chosen;
+  }
+
   // Multi-domain balancing: reserve up to 1 slot for a secondary-domain-specific
   // source when multiple domains apply, and ensure a secondary domain never crowds
   // out primary cross-domain fallback when primary has no domain-specific source.
-  if (hasSecondaryDomains && primarySpecific.length > 0 && secondarySpecific.length > 0) {
-    const primaryCap = Math.max(1, maxSlots - 1);
+  if (
+    hasSecondaryDomains &&
+    primarySpecific.length > 0 &&
+    secondarySpecific.length > 0
+  ) {
+    const primaryCap = Math.max(1, effectiveMaxBeforeReserve - 1);
     for (const item of primarySpecific.slice(0, primaryCap)) {
-      add(item);
+      addWithLimit(item, effectiveMaxBeforeReserve);
     }
-    add(secondarySpecific[0]);
+    addWithLimit(secondarySpecific[0], effectiveMaxBeforeReserve);
   } else if (
     hasSecondaryDomains &&
     primarySpecific.length === 0 &&
     secondarySpecific.length > 0 &&
-    fallbackPool.length > 0 &&
-    maxSlots >= 2
+    fallbackPool.filter((r) => r.source.id !== "web_search").length > 0 &&
+    effectiveMaxBeforeReserve >= 2
   ) {
-    add(fallbackPool[0]);
-    for (const item of secondarySpecific.slice(0, maxSlots - 1)) {
-      add(item);
+    const nonWebFallback = fallbackPool.find((r) => r.source.id !== "web_search");
+    addWithLimit(nonWebFallback, effectiveMaxBeforeReserve);
+    for (const item of secondarySpecific.slice(0, effectiveMaxBeforeReserve - 1)) {
+      addWithLimit(item, effectiveMaxBeforeReserve);
     }
   } else {
-    for (const item of primarySpecific) add(item);
-    for (const item of secondarySpecific) add(item);
+    for (const item of primarySpecific) {
+      addWithLimit(item, effectiveMaxBeforeReserve);
+    }
+    for (const item of secondarySpecific) {
+      addWithLimit(item, effectiveMaxBeforeReserve);
+    }
+  }
+
+  // Place reserved web_search slot into chosen before any remaining open slots
+  if (reservedWebSearch) {
+    addWithLimit(reservedWebSearch, maxSlots);
   }
 
   // Fill any remaining capacity with domain-specific matches first, then cross-domain fallback
-  for (const item of pool.filter((r) => !r.isFallback)) add(item);
-  for (const item of fallbackPool) add(item);
+  for (const item of pool.filter((r) => !r.isFallback)) {
+    addWithLimit(item, maxSlots);
+  }
+  for (const item of fallbackPool) {
+    addWithLimit(item, maxSlots);
+  }
 
   return chosen;
 }

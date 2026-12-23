@@ -129,16 +129,48 @@ export async function fetchJsonWithTimeout<T>(
   }
 }
 
-export function stripHtml(input: string | null | undefined): string {
+const NAMED_HTML_ENTITIES: Record<string, string> = {
+  amp: "&",
+  lt: "<",
+  gt: ">",
+  quot: '"',
+  apos: "'",
+  nbsp: " ",
+  rsquo: "’",
+  lsquo: "‘",
+  rdquo: "”",
+  ldquo: "“",
+  mdash: "—",
+  ndash: "–",
+  hellip: "…",
+};
+
+/**
+ * Decodes common named and numeric HTML entities in candidate titles/snippets.
+ */
+export function decodeHtmlEntities(input: string | null | undefined): string {
   if (!input) return "";
   return input
-    .replace(/<[^>]*>/g, " ")
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'")
-    .replace(/&nbsp;/g, " ")
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : _m;
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff
+        ? String.fromCodePoint(code)
+        : _m;
+    })
+    .replace(/&([a-z]+);/gi, (match, name: string) => {
+      return NAMED_HTML_ENTITIES[name.toLowerCase()] ?? match;
+    });
+}
+
+export function stripHtml(input: string | null | undefined): string {
+  if (!input) return "";
+  return decodeHtmlEntities(input.replace(/<[^>]*>/g, " "))
     .replace(/\s+/g, " ")
     .trim();
 }

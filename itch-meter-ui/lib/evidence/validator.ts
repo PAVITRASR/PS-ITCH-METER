@@ -1,4 +1,4 @@
-import { normalizeDoi } from "./adapters/http";
+import { decodeHtmlEntities, normalizeDoi } from "./adapters/http";
 import { isCommunityOrReviewUrl } from "./adapters/webSearch";
 import { callGroqJson } from "./groqClient";
 import type {
@@ -54,6 +54,119 @@ export function isMetadataOnlyUxCandidate(
     (c.excerpt_kind === "metadata_only" ||
       /^Metadata-only\b/i.test(c.excerpt.trim()))
   );
+}
+
+const ELDERLY_COHORT_RE =
+  /\b(elderly|geriatric|seniors?|older\s+adults?|aging|nursing\s+homes?|dementia|alzheimer)\b/i;
+const PEDIATRIC_COHORT_RE =
+  /\b(pediatric|paediatric|infants?|neonates?|neonatal|newborns?|toddlers?|adolescents?|childhood|children)\b/i;
+const ANIMAL_COHORT_RE =
+  /\b(veterinary|canine|feline|equine|bovine|porcine|mice|murine|rats|zebrafish)\b/i;
+const HUMAN_COHORT_RE =
+  /\b(patients?|elderly|pediatric|adults?|hospital|clinical|medication|caregivers?)\b/i;
+
+/**
+ * Deterministically rejects metadata-only records (no abstract/body text) whose
+ * title indicates an incompatible target population or clinical cohort.
+ */
+export function hasMetadataOnlyPopulationMismatch(
+  statement: string,
+  c: Pick<RawCandidate, "excerpt_kind" | "title">
+): boolean {
+  if (c.excerpt_kind !== "metadata_only") return false;
+  const st = statement.trim();
+  const title = c.title.trim();
+  if (!st || !title) return false;
+
+  const stElderly = ELDERLY_COHORT_RE.test(st);
+  const stPediatric = PEDIATRIC_COHORT_RE.test(st);
+  const titleElderly = ELDERLY_COHORT_RE.test(title);
+  const titlePediatric = PEDIATRIC_COHORT_RE.test(title);
+
+  if (stElderly && !stPediatric && titlePediatric && !titleElderly) return true;
+  if (stPediatric && !stElderly && titleElderly && !titlePediatric) return true;
+
+  const stHuman = HUMAN_COHORT_RE.test(st);
+  const stAnimal = ANIMAL_COHORT_RE.test(st);
+  const titleAnimal = ANIMAL_COHORT_RE.test(title);
+  const titleHuman = HUMAN_COHORT_RE.test(title);
+
+  if (stHuman && !stAnimal && titleAnimal && !titleHuman) return true;
+
+  return false;
+}
+
+/**
+ * Strips leaked internal validator index references (`#3`, `#8`, `[3]`, `indices 7,8`, etc.).
+ */
+export function stripInternalCandidateIndices(text: string): string {
+  return text
+    .replace(
+      /\(\s*(?:(?:#|candidate\s*#?|source\s*#?|item\s*#?|index|indices)\s*\d+(?:\s*[,;&-]\s*(?:#|candidate\s*#?|source\s*#?|item\s*#?)?\d+)*)\s*\)/gi,
+      ""
+    )
+    .replace(/\[\s*\d+\s*\]/g, "")
+    .replace(/\b(?:candidate|source|item|evidence)\s*#\d+\b/gi, "")
+    .replace(/\b(?:indices|index)\s+\d+(?:\s*(?:,|and|&|-)\s*\d+)*\b/gi, "")
+    .replace(/(^|[\s(,:;])#\d+\b/g, "$1")
+    .replace(/\(\s*\)/g, "")
+    .replace(/\s+([,.;:!?])/g, "$1")
+    .replace(/,\s*,+/g, ",")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
+export const AUTHORITATIVE_ONLY_DISCLAIMER =
+  "(Authoritative context only; no validated user-experience evidence is available to confirm user frustration or a market gap.)";
+
+export function sanitizeGapExplanation(
+  rawText: string,
+  gapVerdict: GapVerdict,
+  acceptedUxCount: number
+): string {
+  const hasAuthDisclaimer = rawText.includes(AUTHORITATIVE_ONLY_DISCLAIMER);
+  const bodyWithoutDisclaimer = hasAuthDisclaimer
+    ? rawText.replace(AUTHORITATIVE_ONLY_DISCLAIMER, "").trim()
+    : rawText;
+
+  let cleaned = stripInternalCandidateIndices(bodyWithoutDisclaimer);
+
+  if (acceptedUxCount === 0 && cleaned) {
+    cleaned = cleaned.replace(
+      /\b(?:accepted|validated|strong|direct|these|the)?\s*user[-\s]experience\s+(?:evidence|complaints?|discussions?|feedback|posts?)\b/gi,
+      "authoritative/web context"
+    );
+    cleaned = cleaned.replace(/^[a-z]/, (ch) => ch.toUpperCase());
+  }
+
+  if (
+    gapVerdict === "insufficient_evidence" &&
+    /\b(?:confirms?\s+(?:a\s+)?(?:market\s+)?gap|clear\s+(?:market\s+)?gap\s+exists|strong\s+unmet\s+demand|well[-\s]evidenced\s+gap)\b/i.test(
+      cleaned
+    ) &&
+    !/\b(?:insufficient|cannot\s+confirm|not\s+confirm|no\s+validated)\b/i.test(
+      cleaned
+    )
+  ) {
+    cleaned = cleaned
+      .replace(
+        /\bconfirms?\s+(?:a\s+)?(?:market\s+)?gap\b/gi,
+        "notes topic context (without verified UX demand)"
+      )
+      .replace(
+        /\bclear\s+(?:market\s+)?gap\s+exists\b/gi,
+        "topic context exists without verified UX evidence"
+      )
+      .replace(/\bstrong\s+unmet\s+demand\b/gi, "unverified potential demand")
+      .replace(/\bwell[-\s]evidenced\s+gap\b/gi, "unverified problem context");
+    cleaned = `Insufficient validated UX evidence to confirm a market gap. ${cleaned}`;
+  }
+
+  const finalBody =
+    cleaned.replace(/\s{2,}/g, " ").trim() || "insufficient evidence";
+  return hasAuthDisclaimer
+    ? `${finalBody} ${AUTHORITATIVE_ONLY_DISCLAIMER}`
+    : finalBody;
 }
 
 export function canonicalizeUrl(rawUrl: string): string | null {
@@ -274,7 +387,14 @@ export function prevalidateCandidates(
   const prevalidated: PrevalidatedCandidate[] = [];
   const rejected: RejectedCandidateSummary[] = [];
 
-  for (const c of candidates) {
+  for (const rawCandidate of candidates) {
+    const decodedTitle = decodeHtmlEntities(rawCandidate.title)
+      .replace(/\s+/g, " ")
+      .trim();
+    const c: RawCandidate =
+      decodedTitle !== rawCandidate.title
+        ? { ...rawCandidate, title: decodedTitle }
+        : rawCandidate;
     const allowedSource = allowedById.get(c.source_id);
     const categoryAllowed =
       Boolean(allowedSource) &&
@@ -930,7 +1050,11 @@ export function selectBalancedEvalCandidates(
     "user_experience"
   );
 
-  const prioritizeToolsOverScholarly = classification.domain === "technology";
+  const prioritizeToolsOverScholarly =
+    classification.domain === "technology" ||
+    authItems.some(
+      (c) => c.source_id === "web_search" || c.source_id === "github_repos"
+    );
   const authQueue = buildCategoryRoundRobinQueue(
     authItems,
     originalIndices,
@@ -1081,11 +1205,13 @@ function resolveExistingSolutionsSummary(
     /^(unknown|none|n\/a|na|null|insufficient evidence)$/i.test(trimmed);
 
   if (!isPlaceholder) {
-    return trimmed;
+    return stripInternalCandidateIndices(trimmed);
   }
 
   if (existingSolutionItems.length > 0) {
-    return existingSolutionItems.map((item) => item.name).join(", ");
+    return stripInternalCandidateIndices(
+      existingSolutionItems.map((item) => item.name).join(", ")
+    );
   }
 
   const priorArt = accepted.filter(
@@ -1176,8 +1302,11 @@ export async function validateAndSynthesizeEvidence(
 
   const candidateBlock = evalCandidates
     .map((c, i) => {
+      const previewLimit = c.metadata?.jina_enriched === true ? 700 : 280;
       const shortExcerpt =
-        c.excerpt.length > 220 ? `${c.excerpt.slice(0, 219)}…` : c.excerpt;
+        c.excerpt.length > previewLimit
+          ? `${c.excerpt.slice(0, previewLimit - 1)}…`
+          : c.excerpt;
       const provenance = c.excerpt_kind ?? "unspecified";
       const limitationNote = c.content_limitation
         ? ` | limitation="${c.content_limitation}"`
@@ -1195,7 +1324,7 @@ Below are candidate sources retrieved from domain-specific APIs. Evaluate EACH c
 STRICT VALIDATION RULES:
 1. REJECT homonyms or off-domain keyword collisions (e.g., cooking/recipe "chicken stock" for "stock market"; unrelated software CI tools for "healthcare diagnostics"). Set "domain_match": false.
 2. REJECT candidates that have NO meaningful topical connection to the problem area. However, DO accept domain-relevant sources that address core subtopics of the problem (e.g., T+1 settlement rules or dividend tracking questions for a stock-settlement & dividend tracking problem; property title/encumbrance/deed disputes for a land-ownership portal problem).
-3. Pay strict attention to provenance=metadata_only: those items lack full filing bodies, abstracts, or post text. NEVER accept a metadata_only item as user_experience evidence, and REJECT any metadata_only authoritative item whose title alone does not clearly prove direct topical relevance (e.g., generic conference slides or vague filing headers). If accepting an authoritative metadata_only item on a clear title, state in "relationship" that only title/metadata was retrieved.
+3. Pay strict attention to provenance=metadata_only: those items lack full filing bodies, abstracts, or post text. NEVER accept a metadata_only item as user_experience evidence. For metadata_only authoritative items, enforce a STRICT population & workflow match check: REJECT any metadata_only item that targets a different population cohort or unrelated workflow (e.g., reject a pediatric asthma paper for elderly medication adherence), and only accept a metadata_only authoritative item when its title explicitly aligns with BOTH the target cohort and problem workflow. If accepting an authoritative metadata_only item on a clear title, state in "relationship" that only title/metadata was retrieved.
 4. For accepted items (BOTH domain_match=true AND problem_relevant=true), state a concise "relationship" grounded ONLY in the candidate's title and retrieved excerpt.
 5. Distinguish authoritative evidence (official rules, filings, research studies) from user-experience evidence (complaints, Q&A, developer issues):
    - Do NOT treat authoritative publications as proof of user frustration unless user-experience sources or the study itself explicitly document user pain.
@@ -1205,7 +1334,7 @@ STRICT VALIDATION RULES:
    - Set "gap_found" ONLY when accepted user_experience evidence directly indicates recurring friction or unmet user needs (at least 2 validated UX sources OR at least 1 grounded unmet_pain_items entry). A single standalone compatibility question without concrete unmet pain is "insufficient_evidence".
    - Set "well_served" ONLY when accepted user_experience evidence clearly shows existing tools/processes adequately solve the problem.
 7. Never invent competitors, statistics, or user segments not present in the accepted excerpts. However, whenever ANY accepted GitHub repository, Chrome Web Store/SaaS/product page, or blog tool describes existing prior art for the problem, you MUST list those concrete tools/repos in both "existing_solutions" and "existing_solution_items" (never output "unknown" when prior art was accepted).
-8. In "gap_explanation", NEVER mention raw candidate index numbers (e.g. "indices 7,8"). Refer to sources by their publication/platform name or title. If at least one candidate is accepted yet "gap_verdict" is "insufficient_evidence", explain briefly what the accepted sources cover and what specific claim or UX evidence remains unverified.
+8. In "gap_explanation" and "existing_solutions", NEVER mention internal candidate indices (e.g., "#3", "#8", "[3]", "indices 7,8"). Refer to sources by their publication/platform name or title. NEVER label authoritative blog posts or product pages as "user-experience" evidence, and ensure "gap_explanation" matches "gap_verdict" (if "gap_verdict" is "insufficient_evidence", clearly explain what remains unverified).
 
 CANDIDATES:
 ${candidateBlock}
@@ -1264,8 +1393,13 @@ Respond with ONLY a JSON object:
   evalCandidates.forEach((c, idx) => {
     const ev = evalByIndex.get(idx);
     const metadataOnlyUx = isMetadataOnlyUxCandidate(c);
+    const populationMismatch = hasMetadataOnlyPopulationMismatch(statement, c);
     const isAccepted = Boolean(
-      !metadataOnlyUx && ev && ev.domain_match && ev.problem_relevant
+      !metadataOnlyUx &&
+        !populationMismatch &&
+        ev &&
+        ev.domain_match &&
+        ev.problem_relevant
     );
     const audit = auditById.get(c.source_id);
 
@@ -1301,8 +1435,10 @@ Respond with ONLY a JSON object:
         url: c.url,
         reason: metadataOnlyUx
           ? "Metadata-only record cannot become accepted UX evidence without substantive user discussion text"
-          : ev?.reject_reason?.trim() ||
-            "Rejected as irrelevant to classified domain or specific problem",
+          : populationMismatch
+            ? "Metadata-only record does not match the target population or clinical cohort"
+            : ev?.reject_reason?.trim() ||
+              "Rejected as irrelevant to classified domain or specific problem",
       });
       if (audit) audit.rejected_count += 1;
     }
@@ -1342,12 +1478,16 @@ Respond with ONLY a JSON object:
     ? "insufficient_evidence"
     : rawGapVerdict;
 
-  const rawExplanation = parsed.gap_explanation?.trim() || "insufficient evidence";
+  const rawExplanation = sanitizeGapExplanation(
+    parsed.gap_explanation?.trim() || "insufficient evidence",
+    gapVerdict,
+    acceptedUxCount
+  );
   const gapExplanation =
     accepted.length === 0
       ? "Candidate sources were retrieved, but none passed domain and problem-relevance validation."
       : acceptedUxCount === 0
-        ? `${rawExplanation} (Authoritative context only; no validated user-experience evidence is available to confirm user frustration or a market gap.)`
+        ? `${rawExplanation} ${AUTHORITATIVE_ONLY_DISCLAIMER}`
         : downgradedThinUx
           ? `${rawExplanation} (Single accepted UX item lacks grounded unmet-pain themes; at least 2 validated UX sources or 1 grounded unmet-pain entry are required to confirm a market gap.)`
           : rawExplanation;
