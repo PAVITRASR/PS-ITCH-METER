@@ -1,6 +1,9 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
-const DEFAULT_RPC_TIMEOUT_MS = 3000;
+const DEFAULT_RPC_TIMEOUT_MS = 5000;
+
+let cachedServerClient: { cacheKey: string; client: SupabaseClient } | null =
+  null;
 
 function assertServerOnly() {
   if (typeof window !== "undefined") {
@@ -74,6 +77,11 @@ export function getServerSupabaseClient(
     };
   }
 
+  const cacheKey = `${url}::${serviceRoleKey}::${timeoutMs}`;
+  if (cachedServerClient && cachedServerClient.cacheKey === cacheKey) {
+    return { client: cachedServerClient.client, error: null };
+  }
+
   const client = createClient(url, serviceRoleKey, {
     auth: {
       persistSession: false,
@@ -84,5 +92,6 @@ export function getServerSupabaseClient(
     },
   });
 
+  cachedServerClient = { cacheKey, client };
   return { client, error: null };
 }

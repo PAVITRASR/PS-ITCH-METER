@@ -36,7 +36,8 @@ export async function fetchDiscoveryData(client: SupabaseClient): Promise<{
   const { data: statements, error: stError } = await client
     .from("problem_statements")
     .select("*")
-    .order("itch_score", { ascending: false });
+    .order("itch_score", { ascending: false })
+    .limit(200);
 
   if (stError) {
     return { statements: [], postsById: {}, error: stError.message };

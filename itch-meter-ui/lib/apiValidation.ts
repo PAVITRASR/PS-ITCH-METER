@@ -2,6 +2,80 @@ export const MIN_STATEMENT_LENGTH = 10;
 export const MAX_STATEMENT_LENGTH = 2000;
 export const MAX_GAP_EXPLANATION_LENGTH = 1500;
 export const MAX_CONTEXT_FIELD_LENGTH = 800;
+export const MAX_API_BODY_BYTES = 16 * 1024;
+
+export type BoundedJsonResult =
+  | { ok: true; body: unknown }
+  | { ok: false; status: 400 | 413; error: string };
+
+/**
+ * Reads and parses a JSON request body while enforcing a hard byte ceiling
+ * before full buffering/JSON.parse to mitigate oversized payload abuse.
+ */
+export async function parseBoundedJsonBody(
+  req: Request,
+  maxBytes = MAX_API_BODY_BYTES
+): Promise<BoundedJsonResult> {
+  const contentLengthHeader = req.headers.get("content-length");
+  if (contentLengthHeader) {
+    const declared = Number.parseInt(contentLengthHeader.trim(), 10);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return {
+        ok: false,
+        status: 413,
+        error: `Request body exceeds maximum allowed size (${maxBytes} bytes).`,
+      };
+    }
+  }
+
+  let rawText = "";
+  if (req.body) {
+    const reader = req.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let totalBytes = 0;
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            await reader.cancel().catch(() => undefined);
+            return {
+              ok: false,
+              status: 413,
+              error: `Request body exceeds maximum allowed size (${maxBytes} bytes).`,
+            };
+          }
+          rawText += decoder.decode(value, { stream: true });
+        }
+      }
+      rawText += decoder.decode();
+    } catch {
+      return { ok: false, status: 400, error: "Could not read request body." };
+    }
+  } else {
+    rawText = await req.text().catch(() => "");
+    if (new TextEncoder().encode(rawText).byteLength > maxBytes) {
+      return {
+        ok: false,
+        status: 413,
+        error: `Request body exceeds maximum allowed size (${maxBytes} bytes).`,
+      };
+    }
+  }
+
+  if (!rawText.trim()) {
+    return { ok: false, status: 400, error: "Request body must be a JSON object." };
+  }
+
+  try {
+    return { ok: true, body: JSON.parse(rawText) };
+  } catch {
+    return { ok: false, status: 400, error: "Invalid JSON request body." };
+  }
+}
 
 export type ValidatedAnalyzeInput =
   | { ok: true; statement: string }
@@ -165,6 +239,13 @@ export function mapUpstreamErrorToHttp(
     return {
       status: 502,
       message: "Upstream AI service returned a temporary error. Please try again.",
+    };
+  }
+
+  if (err instanceof SyntaxError) {
+    return {
+      status: 502,
+      message: "Upstream AI service returned malformed data. Please try again.",
     };
   }
 

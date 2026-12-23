@@ -2,16 +2,26 @@ import { NextRequest, NextResponse } from "next/server";
 import { callGroqJson } from "@/lib/evidence/groqClient";
 import {
   mapUpstreamErrorToHttp,
+  parseBoundedJsonBody,
   validateBusinessIdeasBody,
 } from "@/lib/apiValidation";
 import { enforceRateLimit } from "@/lib/rateLimit";
+
+export const maxDuration = 30;
 
 type IdeaItem = { title: string; description: string };
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json().catch(() => null);
-    const validated = validateBusinessIdeasBody(body);
+    const parsedBody = await parseBoundedJsonBody(req);
+    if (!parsedBody.ok) {
+      return NextResponse.json(
+        { error: parsedBody.error },
+        { status: parsedBody.status }
+      );
+    }
+
+    const validated = validateBusinessIdeasBody(parsedBody.body);
 
     if (!validated.ok) {
       return NextResponse.json({ error: validated.error }, { status: 400 });

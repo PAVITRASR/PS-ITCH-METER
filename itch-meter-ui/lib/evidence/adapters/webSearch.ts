@@ -1,3 +1,4 @@
+import { toSafePublicFetchUrl } from "../../urlUtils";
 import type { RawCandidate, SourceDefinition } from "../types";
 import {
   fetchJsonWithTimeout,
@@ -365,8 +366,8 @@ export async function fetchJinaReaderExcerpt(
   targetUrl: string,
   timeoutMs = DEFAULT_JINA_TIMEOUT_MS
 ): Promise<string | null> {
-  const trimmed = targetUrl.trim();
-  if (!/^https?:\/\//i.test(trimmed) || trimmed.startsWith(JINA_READER_PREFIX)) {
+  const canonicalTarget = toSafePublicFetchUrl(targetUrl);
+  if (!canonicalTarget) {
     return null;
   }
 
@@ -374,7 +375,7 @@ export async function fetchJinaReaderExcerpt(
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
-    const resp = await fetch(`${JINA_READER_PREFIX}${trimmed}`, {
+    const resp = await fetch(`${JINA_READER_PREFIX}${canonicalTarget}`, {
       method: "GET",
       headers: {
         Accept: "text/plain, text/markdown;q=0.9",

@@ -72,8 +72,10 @@ export function getRateLimitConfig(scope: RateLimitScope): RateLimitConfig {
 }
 
 /**
- * Extracts client IP from Vercel-populated proxy headers first, falling back to
- * x-real-ip and x-forwarded-for. Never trusts custom client-supplied ID headers.
+ * Extracts client IP from Vercel-populated proxy headers first (`x-vercel-forwarded-for`),
+ * falling back to `x-real-ip` and `x-forwarded-for` for local dev / generic proxies.
+ * Note: outside trusted reverse proxies (e.g., direct Node without Vercel), `x-forwarded-for`
+ * index 0 is client-controlled; deploy behind a trusted edge proxy that overwrites it.
  */
 export function extractClientIp(headers: Headers): string {
   const vercelForwarded = headers.get("x-vercel-forwarded-for");
@@ -270,8 +272,13 @@ export async function enforceRateLimit(
     };
   }
 
+  const effectiveRow: RpcConsumeResult = {
+    ...ipResult.data,
+    remaining: Math.min(ipResult.data.remaining, globalResult.data.remaining),
+  };
+
   return {
     allowed: true,
-    headers: buildRateLimitHeaders(cfg.ipLimit, ipResult.data, false),
+    headers: buildRateLimitHeaders(cfg.ipLimit, effectiveRow, false),
   };
 }
