@@ -7,14 +7,26 @@ export default function SpeculativeIdeasPanel({
   ideas,
   ideasLoading,
   ideasError,
+  ideasRateLimited = false,
+  ideasServiceUnavailable = false,
+  ideasRetrySecondsLeft = null,
   onGenerate,
 }: {
   hasValidatedUx: boolean;
   ideas: BusinessIdea[] | null;
   ideasLoading: boolean;
   ideasError: string | null;
+  ideasRateLimited?: boolean;
+  ideasServiceUnavailable?: boolean;
+  ideasRetrySecondsLeft?: number | null;
   onGenerate: () => void;
 }) {
+  const coolingDown =
+    ideasRateLimited &&
+    ideasRetrySecondsLeft !== null &&
+    ideasRetrySecondsLeft > 0;
+  const buttonDisabled = ideasLoading || coolingDown;
+
   return (
     <section
       aria-label="Speculative business model exploration"
@@ -45,27 +57,44 @@ export default function SpeculativeIdeasPanel({
           <button
             type="button"
             onClick={onGenerate}
-            disabled={ideasLoading}
+            disabled={buttonDisabled}
             className="text-sm underline underline-offset-4 decoration-1 disabled:opacity-50 rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
             style={{ color: "var(--ink)" }}
           >
             {ideasLoading
               ? "Brainstorming…"
-              : ideasError || (ideas && ideas.length === 0)
-                ? "Retry business model ideas (speculative)"
-                : "Suggest business model ideas (speculative)"}
+              : coolingDown
+                ? `Wait ${ideasRetrySecondsLeft}s before retrying`
+                : ideasError || (ideas && ideas.length === 0)
+                  ? "Retry business model ideas (speculative)"
+                  : "Suggest business model ideas (speculative)"}
           </button>
         </div>
       )}
 
       {ideasError && (
-        <p
+        <div
           role="alert"
-          className="text-sm"
-          style={{ color: "var(--itch-high)" }}
+          className="p-3 rounded-lg border text-xs space-y-1"
+          style={{
+            borderColor: "var(--itch-high)",
+            background: "var(--paper-raised)",
+          }}
         >
-          {ideasError}
-        </p>
+          <p className="font-medium" style={{ color: "var(--itch-high)" }}>
+            {ideasRateLimited
+              ? "Idea brainstorming temporarily rate-limited (HTTP 429)"
+              : ideasServiceUnavailable
+                ? "Idea service temporarily unavailable (HTTP 503)"
+                : "Could not brainstorm ideas"}
+          </p>
+          <p style={{ color: "var(--ink-soft)" }}>
+            {ideasError}
+            {coolingDown
+              ? ` Retry enabled automatically in ${ideasRetrySecondsLeft}s.`
+              : ""}
+          </p>
+        </div>
       )}
 
       {ideas && ideas.length === 0 && !ideasLoading && !ideasError && (

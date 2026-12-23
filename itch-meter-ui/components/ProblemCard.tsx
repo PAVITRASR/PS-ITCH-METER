@@ -114,7 +114,7 @@ export default function ProblemCard({
                             href={safeUrl}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="underline underline-offset-2 decoration-1 break-words"
+                            className="underline underline-offset-2 decoration-1 break-words rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
                             style={{ color: "var(--ink)" }}
                           >
                             {post.title}

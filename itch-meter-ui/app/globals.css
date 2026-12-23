@@ -1,12 +1,5 @@
 @import "tailwindcss";
 
-@font-face {
-  font-family: "Fraunces";
-  src: url("https://fonts.gstatic.com/s/fraunces/v31/6NUh8FyLNQOQZAnv9DwvhOMht4XVKuC3v0k.ttf") format("truetype");
-  font-weight: 300 700;
-  font-style: normal;
-}
-
 :root {
   --paper: #F2F0E9;
   --paper-raised: #FBFAF6;
@@ -14,8 +7,8 @@
   --ink-soft: #4A524E;
   --line: #D9D5C8;
 
-  --itch-low: #6B8A6B;
-  --itch-mid: #C98A2C;
+  --itch-low: #2F5D3A;
+  --itch-mid: #8A5300;
   --itch-high: #B33F2B;
 }
 
@@ -32,7 +25,7 @@ html, body {
 }
 
 .font-display {
-  font-family: "Fraunces", Georgia, serif;
+  font-family: var(--font-display), Georgia, serif;
 }
 
 .font-mono, code, pre {
@@ -46,4 +39,9 @@ html, body {
 
 a {
   color: inherit;
+}
+
+select option {
+  background: var(--paper-raised);
+  color: var(--ink);
 }

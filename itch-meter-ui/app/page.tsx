@@ -195,7 +195,7 @@ export default function DashboardPage() {
               <span className="font-mono text-xs">{platformsText}</span>). Authoritative publications are never counted as UX demand, and this batch catalog is separate from the live open-domain{" "}
               <Link
                 href="/analyze"
-                className="underline underline-offset-4 decoration-1"
+                className="underline underline-offset-4 decoration-1 rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
                 style={{ color: "var(--ink)" }}
               >
                 Analyze a Problem

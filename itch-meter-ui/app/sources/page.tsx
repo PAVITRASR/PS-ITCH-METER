@@ -100,7 +100,7 @@ export default function EvidenceExplorerPage() {
             Evidence Explorer inspects the latest live analysis without storing results in the database. Run an analysis in{" "}
             <Link
               href="/analyze"
-              className="underline underline-offset-4 decoration-1"
+              className="underline underline-offset-4 decoration-1 rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
               style={{ color: "var(--ink)" }}
             >
               Analyze a Problem
@@ -177,22 +177,37 @@ export default function EvidenceExplorerPage() {
               className="pt-3 border-t flex flex-wrap gap-3 text-xs"
               style={{ borderColor: "var(--line)", color: "var(--ink-soft)" }}
             >
-              <a href="#accepted-evidence" className="underline underline-offset-4">
+              <a
+                href="#accepted-evidence"
+                className="underline underline-offset-4 rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+              >
                 Accepted Evidence (
                 {result.authoritative_evidence.length +
                   result.user_experience_evidence.length}
                 )
               </a>
-              <a href="#rejected-samples" className="underline underline-offset-4">
+              <a
+                href="#rejected-samples"
+                className="underline underline-offset-4 rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+              >
                 Rejected Samples ({result.rejected_samples.length})
               </a>
-              <a href="#retrieval-audit" className="underline underline-offset-4">
+              <a
+                href="#retrieval-audit"
+                className="underline underline-offset-4 rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+              >
                 Retrieval Audit ({result.sources_searched.length})
               </a>
-              <a href="#coverage-exclusions" className="underline underline-offset-4">
+              <a
+                href="#coverage-exclusions"
+                className="underline underline-offset-4 rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+              >
                 Geo Exclusions &amp; Gaps ({excludedGeo.length})
               </a>
-              <a href="#source-registry" className="underline underline-offset-4">
+              <a
+                href="#source-registry"
+                className="underline underline-offset-4 rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+              >
                 Source Registry
               </a>
             </nav>
@@ -291,7 +306,7 @@ export default function EvidenceExplorerPage() {
                           href={href}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="underline underline-offset-2 decoration-1 font-medium break-words block"
+                          className="underline underline-offset-2 decoration-1 font-medium break-words block rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
                         >
                           {sample.title}
                         </a>
@@ -375,7 +390,7 @@ export default function EvidenceExplorerPage() {
                         )}
                     </div>
 
-                    <div className="text-xs" style={{ color: "var(--ink-soft)" }}>
+                    <div className="text-xs break-words" style={{ color: "var(--ink-soft)" }}>
                       <span className="font-medium" style={{ color: "var(--ink)" }}>
                         Queries executed:{" "}
                       </span>
@@ -384,7 +399,7 @@ export default function EvidenceExplorerPage() {
                         : "none"}
                     </div>
 
-                    <div className="text-xs" style={{ color: "var(--ink-soft)" }}>
+                    <div className="text-xs break-words" style={{ color: "var(--ink-soft)" }}>
                       <span className="font-medium" style={{ color: "var(--ink)" }}>
                         Technical limitations:{" "}
                       </span>
@@ -392,7 +407,7 @@ export default function EvidenceExplorerPage() {
                     </div>
 
                     {entry.error && (
-                      <div className="text-xs" style={{ color: "var(--itch-high)" }}>
+                      <div className="text-xs break-words" style={{ color: "var(--itch-high)" }}>
                         <span className="font-medium">Error: </span>
                         {entry.error}
                       </div>

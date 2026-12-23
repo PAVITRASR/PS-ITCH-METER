@@ -118,7 +118,7 @@ export default function AnalysisSummary({
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="font-medium">{sol.name}</span>
                         <span
-                          className="px-1.5 py-0.5 rounded-full text-[11px]"
+                          className="px-2 py-0.5 rounded-full text-xs"
                           style={{
                             border: "1px solid var(--line)",
                             color: "var(--ink-soft)",
@@ -138,7 +138,7 @@ export default function AnalysisSummary({
                               href={href}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="underline underline-offset-2 break-all"
+                              className="underline underline-offset-2 break-all rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
                               style={{ color: "var(--ink)" }}
                             >
                               {href}
@@ -171,7 +171,7 @@ export default function AnalysisSummary({
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="font-medium">{pain.theme}</span>
                         <span
-                          className="px-1.5 py-0.5 rounded-full text-[11px] uppercase"
+                          className="px-2 py-0.5 rounded-full text-xs uppercase"
                           style={{
                             border: "1px solid var(--line)",
                             color: "var(--ink-soft)",
@@ -191,7 +191,7 @@ export default function AnalysisSummary({
                               href={href}
                               target="_blank"
                               rel="noopener noreferrer"
-                              className="underline underline-offset-2 break-all"
+                              className="underline underline-offset-2 break-all rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
                               style={{ color: "var(--ink)" }}
                             >
                               {href}

@@ -121,7 +121,12 @@ export function formatHttpErrorMessage(
   retryAfterHeader: string | null,
   bodyError: string | null,
   fallbackMessage: string
-): { message: string; retryAfterSeconds: number | null; isRateLimited: boolean } {
+): {
+  message: string;
+  retryAfterSeconds: number | null;
+  isRateLimited: boolean;
+  isServiceUnavailable: boolean;
+} {
   if (status === 429) {
     const retryAfterSeconds = parseRetryAfterSeconds(retryAfterHeader);
     const base =
@@ -130,12 +135,34 @@ export function formatHttpErrorMessage(
     const message = retryAfterSeconds
       ? `${base} Try again in ${retryAfterSeconds} second${retryAfterSeconds === 1 ? "" : "s"}.`
       : base;
-    return { message, retryAfterSeconds, isRateLimited: true };
+    return {
+      message,
+      retryAfterSeconds,
+      isRateLimited: true,
+      isServiceUnavailable: false,
+    };
+  }
+
+  if (status === 503) {
+    const retryAfterSeconds = parseRetryAfterSeconds(retryAfterHeader);
+    const base =
+      bodyError ||
+      "Service temporarily unavailable while verifying capacity or upstream dependencies.";
+    const message = retryAfterSeconds
+      ? `${base} Try again in ${retryAfterSeconds} second${retryAfterSeconds === 1 ? "" : "s"}.`
+      : `${base} Please wait a moment and retry.`;
+    return {
+      message,
+      retryAfterSeconds,
+      isRateLimited: false,
+      isServiceUnavailable: true,
+    };
   }
 
   return {
     message: bodyError || `${fallbackMessage} (HTTP ${status}).`,
     retryAfterSeconds: null,
     isRateLimited: false,
+    isServiceUnavailable: false,
   };
 }

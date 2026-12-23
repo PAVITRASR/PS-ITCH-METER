@@ -98,7 +98,7 @@ export default function DiagnosticsPanel({
       )}
 
       {diag.retrieval.failures.length > 0 && (
-        <div style={{ color: "var(--itch-high)" }}>
+        <div className="break-words" style={{ color: "var(--itch-high)" }}>
           <span className="font-medium">Retrieval failures: </span>
           {diag.retrieval.failures
             .map((f) => `${f.source_name}: ${f.reason}`)
@@ -159,14 +159,14 @@ export default function DiagnosticsPanel({
               {result.sources_searched.map((entry) => (
                 <div
                   key={entry.source_id}
-                  className="pb-2 border-b last:border-b-0 last:pb-0"
+                  className="pb-2 border-b last:border-b-0 last:pb-0 min-w-0 break-words space-y-1"
                   style={{ borderColor: "var(--line)" }}
                 >
                   <div className="font-medium">
                     {entry.source_name} (
                     {entry.evidence_category.replace(/_/g, " ")})
                   </div>
-                  <div style={{ color: "var(--ink-soft)" }}>
+                  <div className="break-words" style={{ color: "var(--ink-soft)" }}>
                     Queries: {entry.queries_executed.join(" | ") || "none"} ·
                     Retrieved: {entry.raw_count} · Accepted:{" "}
                     {entry.accepted_count} · Rejected: {entry.rejected_count}
@@ -174,7 +174,7 @@ export default function DiagnosticsPanel({
                       ? ` · Capped: ${entry.skipped_count}`
                       : ""}
                   </div>
-                  <div style={{ color: "var(--ink-soft)" }}>
+                  <div className="break-words" style={{ color: "var(--ink-soft)" }}>
                     Limitation: {entry.limitations}
                     {entry.error ? ` (Fetch error: ${entry.error})` : ""}
                   </div>

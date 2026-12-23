@@ -10,9 +10,11 @@ export default function AnalyzerForm({
   statement,
   onChange,
   onSubmit,
+  onCancel,
   loading,
   error,
   isRateLimited,
+  isServiceUnavailable = false,
   retrySecondsLeft,
   onClear,
   hasResult,
@@ -20,9 +22,11 @@ export default function AnalyzerForm({
   statement: string;
   onChange: (value: string) => void;
   onSubmit: () => void;
+  onCancel?: () => void;
   loading: boolean;
   error: string | null;
   isRateLimited: boolean;
+  isServiceUnavailable?: boolean;
   retrySecondsLeft: number | null;
   onClear: () => void;
   hasResult: boolean;
@@ -96,6 +100,17 @@ export default function AnalyzerForm({
                 : "Analyze Domain & Evidence"}
           </button>
 
+          {loading && onCancel && (
+            <button
+              type="button"
+              onClick={onCancel}
+              className="px-3.5 py-2 rounded-full text-xs font-medium border focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+              style={{ borderColor: "var(--line)", color: "var(--ink)" }}
+            >
+              Cancel
+            </button>
+          )}
+
           {hasResult && !loading && (
             <button
               type="button"
@@ -121,6 +136,24 @@ export default function AnalyzerForm({
         </p>
       </div>
 
+      {loading && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="mt-4 p-4 rounded-lg border text-xs leading-relaxed"
+          style={{
+            borderColor: "var(--line)",
+            background: "var(--paper)",
+            color: "var(--ink-soft)",
+          }}
+        >
+          <span className="font-medium" style={{ color: "var(--ink)" }}>
+            Running open-domain evidence pipeline:{" "}
+          </span>
+          classifying domain &amp; geography, querying registered and web sources, enriching thin snippets, and validating citations against real excerpts (typically 10–25 seconds).
+        </div>
+      )}
+
       {error && (
         <div
           role="alert"
@@ -130,13 +163,15 @@ export default function AnalyzerForm({
             background: "var(--paper)",
           }}
         >
-          <div>
+          <div className="min-w-0 flex-1">
             <p className="font-medium" style={{ color: "var(--itch-high)" }}>
               {isRateLimited
-                ? "Analysis temporarily rate-limited"
-                : "Analysis error"}
+                ? "Analysis temporarily rate-limited (HTTP 429)"
+                : isServiceUnavailable
+                  ? "Analysis service temporarily unavailable (HTTP 503)"
+                  : "Analysis error"}
             </p>
-            <p className="text-xs mt-1" style={{ color: "var(--ink-soft)" }}>
+            <p className="text-xs mt-1 break-words" style={{ color: "var(--ink-soft)" }}>
               {error}
               {coolingDown
                 ? ` Retry enabled automatically in ${retrySecondsLeft}s.`

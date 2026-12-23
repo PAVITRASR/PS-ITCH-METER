@@ -180,8 +180,12 @@ export default function ExplorePage() {
                   onChange={(e) =>
                     setFilters((f) => ({ ...f, domain: e.target.value }))
                   }
-                  className="w-full px-3 py-2 rounded-lg border text-sm bg-transparent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
-                  style={{ borderColor: "var(--line)" }}
+                  className="w-full px-3 py-2 rounded-lg border text-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+                  style={{
+                    borderColor: "var(--line)",
+                    background: "var(--paper-raised)",
+                    color: "var(--ink)",
+                  }}
                 >
                   <option value="all">All domains</option>
                   {domains.map((d) => (
@@ -206,8 +210,12 @@ export default function ExplorePage() {
                   onChange={(e) =>
                     setFilters((f) => ({ ...f, confidence: e.target.value }))
                   }
-                  className="w-full px-3 py-2 rounded-lg border text-sm bg-transparent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
-                  style={{ borderColor: "var(--line)" }}
+                  className="w-full px-3 py-2 rounded-lg border text-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+                  style={{
+                    borderColor: "var(--line)",
+                    background: "var(--paper-raised)",
+                    color: "var(--ink)",
+                  }}
                 >
                   <option value="all">All confidence</option>
                   {confidences.map((c) => (
@@ -232,8 +240,12 @@ export default function ExplorePage() {
                   onChange={(e) =>
                     setFilters((f) => ({ ...f, scope: e.target.value }))
                   }
-                  className="w-full px-3 py-2 rounded-lg border text-sm bg-transparent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
-                  style={{ borderColor: "var(--line)" }}
+                  className="w-full px-3 py-2 rounded-lg border text-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+                  style={{
+                    borderColor: "var(--line)",
+                    background: "var(--paper-raised)",
+                    color: "var(--ink)",
+                  }}
                 >
                   <option value="all">All scopes</option>
                   {scopes.map((s) => (
@@ -267,8 +279,12 @@ export default function ExplorePage() {
                         scoreStatus: e.target.value as ScoreStatusFilter,
                       }))
                     }
-                    className="text-sm px-3 py-1.5 rounded-full border bg-transparent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
-                    style={{ borderColor: "var(--line)" }}
+                    className="text-sm px-3 py-1.5 rounded-full border focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+                    style={{
+                      borderColor: "var(--line)",
+                      background: "var(--paper-raised)",
+                      color: "var(--ink)",
+                    }}
                   >
                     <option value="all">All ({items.length})</option>
                     <option value="scored">Scored only ({totalScored})</option>
@@ -280,13 +296,10 @@ export default function ExplorePage() {
 
                 <label
                   htmlFor="explore-min-score"
-                  className="flex items-center gap-2 text-sm"
-                  style={{
-                    color: "var(--ink-soft)",
-                    opacity: filters.scoreStatus === "unscored" ? 0.5 : 1,
-                  }}
+                  className="flex flex-wrap items-center gap-2 text-sm"
+                  style={{ color: "var(--ink-soft)" }}
                 >
-                  Min itch score
+                  <span>Min itch score</span>
                   <input
                     id="explore-min-score"
                     type="range"
@@ -300,7 +313,7 @@ export default function ExplorePage() {
                         minScore: Number(e.target.value),
                       }))
                     }
-                    className="w-32 accent-current focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] disabled:cursor-not-allowed"
+                    className="w-28 sm:w-32 accent-current focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] disabled:opacity-40 disabled:cursor-not-allowed"
                   />
                   <span className="tabular-nums font-mono text-xs min-w-[2.25rem]">
                     {filters.scoreStatus === "unscored"
@@ -328,8 +341,12 @@ export default function ExplorePage() {
                         sortBy: e.target.value as ExploreSortOption,
                       }))
                     }
-                    className="text-sm px-3 py-1.5 rounded-full border bg-transparent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
-                    style={{ borderColor: "var(--line)" }}
+                    className="text-sm px-3 py-1.5 rounded-full border focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+                    style={{
+                      borderColor: "var(--line)",
+                      background: "var(--paper-raised)",
+                      color: "var(--ink)",
+                    }}
                   >
                     <option value="score-desc">Highest Itch Score</option>
                     <option value="score-asc">Lowest Itch Score</option>
@@ -404,6 +421,7 @@ export default function ExplorePage() {
             </div>
           ) : (
             <section aria-label="Filtered problem statements">
+              <h2 className="sr-only">Stored Problem Statements</h2>
               {filtered.map((item) => (
                 <ProblemCard key={item.id} item={item} postsById={postsById} />
               ))}

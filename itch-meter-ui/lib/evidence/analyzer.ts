@@ -351,10 +351,6 @@ export async function analyzeProblemStatement(
     auditEntries: postStructuralAudit,
   } = prevalidateCandidates(candidates, selectedSources, initialAudit);
 
-  const totalRawCandidates = postStructuralAudit.reduce(
-    (sum, a) => sum + a.raw_count,
-    0
-  );
   const sourcesFailed = postStructuralAudit.filter((a) => Boolean(a.error)).length;
   const sourcesSucceeded = Math.max(0, postStructuralAudit.length - sourcesFailed);
 

@@ -6,6 +6,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -25,12 +26,16 @@ type AnalysisContextValue = {
   loading: boolean;
   error: string | null;
   isRateLimited: boolean;
+  isServiceUnavailable: boolean;
   retrySecondsLeft: number | null;
   ideas: BusinessIdea[] | null;
   ideasLoading: boolean;
   ideasError: string | null;
   ideasRateLimited: boolean;
+  ideasServiceUnavailable: boolean;
+  ideasRetrySecondsLeft: number | null;
   analyze: (inputStatement?: string) => Promise<void>;
+  cancelAnalysis: () => void;
   generateIdeas: () => Promise<void>;
   clearAnalysis: () => void;
 };
@@ -45,12 +50,17 @@ export function AnalysisProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isRateLimited, setIsRateLimited] = useState(false);
+  const [isServiceUnavailable, setIsServiceUnavailable] = useState(false);
   const [retrySecondsLeft, setRetrySecondsLeft] = useState<number | null>(null);
 
   const [ideas, setIdeas] = useState<BusinessIdea[] | null>(null);
   const [ideasLoading, setIdeasLoading] = useState(false);
   const [ideasError, setIdeasError] = useState<string | null>(null);
   const [ideasRateLimited, setIdeasRateLimited] = useState(false);
+  const [ideasServiceUnavailable, setIdeasServiceUnavailable] = useState(false);
+  const [ideasRetrySecondsLeft, setIdeasRetrySecondsLeft] = useState<number | null>(null);
+
+  const analyzeAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     if (retrySecondsLeft === null || retrySecondsLeft <= 0) return;
@@ -63,6 +73,31 @@ export function AnalysisProvider({ children }: { children: ReactNode }) {
     return () => window.clearInterval(timer);
   }, [retrySecondsLeft]);
 
+  useEffect(() => {
+    if (ideasRetrySecondsLeft === null || ideasRetrySecondsLeft <= 0) return;
+    const timer = window.setInterval(() => {
+      setIdeasRetrySecondsLeft((prev) => {
+        if (prev === null || prev <= 1) return null;
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [ideasRetrySecondsLeft]);
+
+  useEffect(() => {
+    return () => {
+      analyzeAbortRef.current?.abort();
+    };
+  }, []);
+
+  const cancelAnalysis = useCallback(() => {
+    if (analyzeAbortRef.current) {
+      analyzeAbortRef.current.abort();
+      analyzeAbortRef.current = null;
+      setLoading(false);
+    }
+  }, []);
+
   const analyze = useCallback(
     async (inputStatement?: string) => {
       const target = inputStatement ?? statement;
@@ -70,12 +105,19 @@ export function AnalysisProvider({ children }: { children: ReactNode }) {
       if (!check.valid) {
         setError(check.reason ?? "Please provide a valid problem statement.");
         setIsRateLimited(false);
+        setIsServiceUnavailable(false);
+        setRetrySecondsLeft(null);
         return;
       }
+
+      analyzeAbortRef.current?.abort();
+      const controller = new AbortController();
+      analyzeAbortRef.current = controller;
 
       setLoading(true);
       setError(null);
       setIsRateLimited(false);
+      setIsServiceUnavailable(false);
       setRetrySecondsLeft(null);
       setResult(null);
       setAnalyzedStatement(null);
@@ -83,14 +125,19 @@ export function AnalysisProvider({ children }: { children: ReactNode }) {
       setIdeas(null);
       setIdeasError(null);
       setIdeasRateLimited(false);
+      setIdeasServiceUnavailable(false);
+      setIdeasRetrySecondsLeft(null);
 
       try {
         const res = await fetch("/api/analyze", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ statement: target.trim() }),
+          signal: controller.signal,
         });
         const data = await res.json().catch(() => null);
+
+        if (controller.signal.aborted) return;
 
         if (!res.ok) {
           const parsed = formatHttpErrorMessage(
@@ -101,6 +148,7 @@ export function AnalysisProvider({ children }: { children: ReactNode }) {
           );
           setError(parsed.message);
           setIsRateLimited(parsed.isRateLimited);
+          setIsServiceUnavailable(parsed.isServiceUnavailable);
           setRetrySecondsLeft(parsed.retryAfterSeconds);
         } else if (!data) {
           setError("Analysis service returned an invalid response.");
@@ -109,10 +157,16 @@ export function AnalysisProvider({ children }: { children: ReactNode }) {
           setAnalyzedStatement(target.trim());
           setAnalyzedAt(new Date().toISOString());
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          return;
+        }
         setError("Could not reach the analysis service. Please check your connection and try again.");
       } finally {
-        setLoading(false);
+        if (analyzeAbortRef.current === controller) {
+          analyzeAbortRef.current = null;
+          setLoading(false);
+        }
       }
     },
     [statement]
@@ -126,6 +180,8 @@ export function AnalysisProvider({ children }: { children: ReactNode }) {
     setIdeasLoading(true);
     setIdeasError(null);
     setIdeasRateLimited(false);
+    setIdeasServiceUnavailable(false);
+    setIdeasRetrySecondsLeft(null);
 
     try {
       const res = await fetch("/api/business-ideas", {
@@ -151,6 +207,8 @@ export function AnalysisProvider({ children }: { children: ReactNode }) {
         );
         setIdeasError(parsed.message);
         setIdeasRateLimited(parsed.isRateLimited);
+        setIdeasServiceUnavailable(parsed.isServiceUnavailable);
+        setIdeasRetrySecondsLeft(parsed.retryAfterSeconds);
       } else if (!data || !Array.isArray(data.ideas)) {
         setIdeas(null);
         setIdeasError("Business idea service returned an unexpected response.");
@@ -166,15 +224,21 @@ export function AnalysisProvider({ children }: { children: ReactNode }) {
   }, [analyzedStatement, result, statement]);
 
   const clearAnalysis = useCallback(() => {
+    analyzeAbortRef.current?.abort();
+    analyzeAbortRef.current = null;
+    setLoading(false);
     setResult(null);
     setAnalyzedStatement(null);
     setAnalyzedAt(null);
     setError(null);
     setIsRateLimited(false);
+    setIsServiceUnavailable(false);
     setRetrySecondsLeft(null);
     setIdeas(null);
     setIdeasError(null);
     setIdeasRateLimited(false);
+    setIdeasServiceUnavailable(false);
+    setIdeasRetrySecondsLeft(null);
   }, []);
 
   const value = useMemo<AnalysisContextValue>(
@@ -187,12 +251,16 @@ export function AnalysisProvider({ children }: { children: ReactNode }) {
       loading,
       error,
       isRateLimited,
+      isServiceUnavailable,
       retrySecondsLeft,
       ideas,
       ideasLoading,
       ideasError,
       ideasRateLimited,
+      ideasServiceUnavailable,
+      ideasRetrySecondsLeft,
       analyze,
+      cancelAnalysis,
       generateIdeas,
       clearAnalysis,
     }),
@@ -204,12 +272,16 @@ export function AnalysisProvider({ children }: { children: ReactNode }) {
       loading,
       error,
       isRateLimited,
+      isServiceUnavailable,
       retrySecondsLeft,
       ideas,
       ideasLoading,
       ideasError,
       ideasRateLimited,
+      ideasServiceUnavailable,
+      ideasRetrySecondsLeft,
       analyze,
+      cancelAnalysis,
       generateIdeas,
       clearAnalysis,
     ]

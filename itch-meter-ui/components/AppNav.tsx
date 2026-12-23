@@ -21,7 +21,7 @@ export default function AppNav() {
         borderColor: "var(--line)",
       }}
     >
-      <div className="max-w-6xl mx-auto px-4 sm:px-6 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+      <div className="max-w-6xl mx-auto px-4 sm:px-6 py-2.5 sm:py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 sm:gap-3">
         <div className="flex items-baseline gap-3">
           <Link
             href="/"
@@ -38,7 +38,10 @@ export default function AppNav() {
           </span>
         </div>
 
-        <nav aria-label="Primary" className="flex flex-wrap items-center gap-1.5">
+        <nav
+          aria-label="Primary"
+          className="flex items-center gap-1.5 overflow-x-auto pb-0.5 sm:pb-0 sm:flex-wrap"
+        >
           {NAV_ITEMS.map((item) => {
             const isActive =
               item.href === "/"
@@ -50,7 +53,7 @@ export default function AppNav() {
                 key={item.href}
                 href={item.href}
                 aria-current={isActive ? "page" : undefined}
-                className="px-3.5 py-1.5 rounded-full text-sm font-medium border focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+                className="px-3 sm:px-3.5 py-1 sm:py-1.5 rounded-full text-xs sm:text-sm font-medium border whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
                 style={
                   isActive
                     ? {
