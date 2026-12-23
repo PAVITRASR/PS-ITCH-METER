@@ -17,7 +17,15 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import cluster_and_enrich as ce  # noqa: E402
+import env_config as ec  # noqa: E402
 import scrape_hn as sh  # noqa: E402
+
+PHASE2_MIGRATION_PATH = (
+    REPO_ROOT
+    / "supabase"
+    / "migrations"
+    / "20261223000001_phase2_indexes_and_privileges.sql"
+)
 
 
 MIGRATION_PATH = (
@@ -765,7 +773,7 @@ class TestSupabaseGetReliability(unittest.TestCase):
         self.assertEqual(mock_http_err.call_count, 1)
         self.assertEqual(mock_sleep_err.call_count, 0)
 
-    def test_post_and_groq_do_not_automatically_retry_on_timeout(self):
+    def test_post_does_not_retry_and_groq_retries_bounded_on_timeout(self):
         with patch.object(
             ce.requests, "post", side_effect=requests.ReadTimeout("post timed out")
         ) as mock_post, patch.object(ce.time, "sleep") as mock_sleep:
@@ -783,8 +791,8 @@ class TestSupabaseGetReliability(unittest.TestCase):
             with self.assertRaises(requests.ReadTimeout):
                 ce.call_groq("prompt", config=self.cfg)
 
-        self.assertEqual(mock_groq_post.call_count, 1)
-        self.assertEqual(mock_sleep_groq.call_count, 0)
+        self.assertEqual(mock_groq_post.call_count, 1 + ce.GROQ_MAX_RETRIES)
+        self.assertEqual(mock_sleep_groq.call_count, ce.GROQ_MAX_RETRIES)
 
     def test_pagination_and_request_logging_are_concise_and_redacted(self):
         page1 = [dict(self.sample_posts[0], id=f"00000000-0000-0000-0000-{i:012d}") for i in range(2)]
@@ -1245,10 +1253,11 @@ class TestGroqRateLimitReliability(unittest.TestCase):
         self.assertEqual(summary_run2["batches"], 1)
         self.assertEqual(summary_run2["inserted"], 1)
         self.assertEqual(len(seen_groq_prompts), 1)
-        self.assertNotIn(self.posts[0]["id"], seen_groq_prompts[0])
-        self.assertNotIn(self.posts[1]["id"], seen_groq_prompts[0])
-        self.assertIn(self.posts[2]["id"], seen_groq_prompts[0])
-        self.assertIn(self.posts[3]["id"], seen_groq_prompts[0])
+        self.assertNotIn(self.posts[0]["title"], seen_groq_prompts[0])
+        self.assertNotIn(self.posts[1]["title"], seen_groq_prompts[0])
+        self.assertIn(self.posts[2]["title"], seen_groq_prompts[0])
+        self.assertIn(self.posts[3]["title"], seen_groq_prompts[0])
+        self.assertNotIn(self.posts[2]["id"], seen_groq_prompts[0])
         self.assertEqual(len(stored_rows), 2)
         self.assertEqual(stored_rows[0]["cluster_fingerprint"], batch1_fp)
         self.assertNotEqual(stored_rows[1]["cluster_fingerprint"], batch1_fp)
@@ -1527,6 +1536,237 @@ class TestMultiDomainCliAndIsolation(unittest.TestCase):
             row["cluster_fingerprint"],
             ce.compute_cluster_fingerprint("devtools", [self.posts[0]["id"]], require_non_empty=True),
         )
+
+
+class TestPhase2BackendHardening(unittest.TestCase):
+    def setUp(self):
+        self.cfg = {
+            "SUPABASE_URL": "https://hardened-example.supabase.co",
+            "SUPABASE_SERVICE_ROLE_KEY": "sb-secret-service-key",
+            "GROQ_API_KEY": "gsk_secret_groq_key",
+        }
+        self.posts = [
+            {
+                "id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+                "title": "Unicode test — café & em-dash™",
+                "points": 55,
+                "num_comments": 9,
+                "url": "https://example.com/post-1",
+                "created_at_source": "2026-03-01T00:00:00Z",
+            },
+            {
+                "id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+                "title": "Second billing friction thread",
+                "points": 31,
+                "num_comments": 4,
+                "url": "https://example.com/post-2",
+                "created_at_source": "2026-03-02T00:00:00Z",
+            },
+        ]
+
+    def test_phase2_migration_and_gitignore(self):
+        sql = PHASE2_MIGRATION_PATH.read_text(encoding="utf-8")
+        self.assertIn(
+            "CREATE INDEX IF NOT EXISTS idx_raw_posts_domain_points_id", sql
+        )
+        self.assertIn("ON public.raw_posts (domain, points DESC, id ASC)", sql)
+        self.assertIn(
+            "CREATE INDEX IF NOT EXISTS idx_problem_statements_domain_created", sql
+        )
+        self.assertIn(
+            "ON public.problem_statements (domain, created_at ASC, id ASC)", sql
+        )
+        self.assertIn(
+            "REVOKE MAINTAIN ON TABLE public.raw_posts, public.problem_statements", sql
+        )
+
+        gitignore = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn("supabase/.temp/", gitignore)
+
+    def test_env_config_utf8_and_safe_host_logging(self):
+        ec.configure_utf8_stdio()
+        fake_env = {
+            "SUPABASE_URL": "https://my-staging-ref.supabase.co",
+            "SUPABASE_SERVICE_ROLE_KEY": "super-secret-service-key",
+        }
+        stdout_buf = io.StringIO()
+        with patch.dict("os.environ", fake_env, clear=True), patch.object(
+            ec, "ENV_CANDIDATES", ()
+        ), contextlib.redirect_stdout(stdout_buf):
+            loaded = ec.load_required_env(("SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY"))
+
+        self.assertEqual(loaded["SUPABASE_URL"], fake_env["SUPABASE_URL"])
+        logs = stdout_buf.getvalue()
+        self.assertIn("supabase_host=my-staging-ref.supabase.co", logs)
+        self.assertNotIn("super-secret-service-key", logs)
+
+    def test_scrape_hn_retries_separated_counts_and_dry_run(self):
+        calls = {"get": 0, "post": 0}
+
+        def flaky_hn_get(url, params=None, timeout=None):
+            calls["get"] += 1
+            if calls["get"] == 1:
+                raise sh.requests.Timeout("timed out")
+            if calls["get"] == 2:
+                return make_mock_response(429, headers={"retry-after": "0"})
+            return make_mock_response(
+                200,
+                json_data={
+                    "hits": [
+                        {
+                            "objectID": "hn-100",
+                            "title": "Invoice pain",
+                            "points": 10,
+                            "num_comments": 2,
+                            "created_at": "2026-03-01T00:00:00Z",
+                        }
+                    ]
+                },
+            )
+
+        with patch.object(sh.requests, "get", side_effect=flaky_hn_get), patch.object(
+            sh.time, "sleep"
+        ):
+            hits = sh.fetch_hn_posts("invoicing pain")
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(calls["get"], 3)
+
+        # Duplicate raw_id vs missing raw_id separated accurately
+        rows = [
+            {"raw_id": "101", "title": "First"},
+            {"raw_id": "101", "title": "Duplicate"},
+            {"raw_id": "", "title": "Missing"},
+            {"raw_id": None, "title": "Missing 2"},
+        ]
+        deduped, dups, missing = sh.partition_rows_by_raw_id(rows)
+        self.assertEqual(len(deduped), 1)
+        self.assertEqual(dups, 1)
+        self.assertEqual(missing, 2)
+
+        def flaky_supabase_post(url, headers=None, json=None, timeout=None):
+            calls["post"] += 1
+            if calls["post"] == 1:
+                return make_mock_response(503, text="upstream unavailable")
+            return make_mock_response(201, text="")
+
+        with patch.object(
+            sh.requests, "post", side_effect=flaky_supabase_post
+        ), patch.object(sh.time, "sleep"):
+            stats = sh.insert_into_supabase(rows, config=self.cfg)
+        self.assertEqual(calls["post"], 2)
+        self.assertEqual(stats["duplicate_raw_ids"], 1)
+        self.assertEqual(stats["missing_raw_ids"], 2)
+
+        # --dry-run must NOT call Supabase POST or require Supabase credentials
+        parsed = sh.parse_args(["--domain", "security", "--dry-run"])
+        self.assertTrue(parsed.dry_run)
+        with patch.object(
+            sh.requests,
+            "get",
+            return_value=make_mock_response(
+                200,
+                json_data={
+                    "hits": [
+                        {"objectID": "sec-1", "title": "IAM permissions nightmare"}
+                    ]
+                },
+            ),
+        ), patch.object(sh.requests, "post") as mock_post_dry:
+            stdout_buf = io.StringIO()
+            with contextlib.redirect_stdout(stdout_buf):
+                sh.main(["--domain", "security", "--dry-run"])
+        self.assertEqual(mock_post_dry.call_count, 0)
+        self.assertIn("previewed (dry-run)", stdout_buf.getvalue())
+
+    def test_cluster_prompt_omits_uuid_and_url_and_defaults_batch_40(self):
+        prompt = ce.build_prompt(self.posts, domain="devtools")
+        self.assertIn('[0] title="Unicode test — café & em-dash™" | points=55 | comments=9', prompt)
+        self.assertNotIn("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa", prompt)
+        self.assertNotIn("https://example.com/post-1", prompt)
+        self.assertNotIn("id=", prompt)
+        self.assertNotIn("url=", prompt)
+
+        args_default = ce.parse_args([])
+        self.assertEqual(args_default.batch_size, 40)
+        self.assertFalse(args_default.dry_run)
+        args_custom = ce.parse_args(["--domain", "security", "--batch-size", "25", "--dry-run"])
+        self.assertEqual(args_custom.batch_size, 25)
+        self.assertTrue(args_custom.dry_run)
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                ce.parse_args(["--batch-size", "0"])
+            self.assertEqual(ctx.exception.code, 2)
+
+    def test_groq_retries_transient_5xx_and_timeout(self):
+        ok_resp = make_mock_response(
+            200,
+            json_data={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": json.dumps({"clusters": []})},
+                    }
+                ],
+                "usage": {"total_tokens": 300},
+            },
+        )
+        responses = [
+            ce.requests.Timeout("groq slow"),
+            make_mock_response(503, text="service unavailable"),
+            ok_resp,
+        ]
+
+        def flaky_post(*args, **kwargs):
+            nxt = responses.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+
+        with patch.object(ce.requests, "post", side_effect=flaky_post), patch.object(
+            ce.time, "sleep"
+        ) as mock_sleep:
+            clusters, _telemetry = ce.call_groq_with_telemetry("prompt", config=self.cfg)
+        self.assertEqual(clusters, [])
+        self.assertEqual(mock_sleep.call_count, 2)
+
+    def test_max_pages_truncation_warning_and_dry_run_skip(self):
+        full_cluster_page = [
+            {
+                "id": "11111111-1111-1111-1111-111111111111",
+                "domain": "fintech",
+                "source_post_ids": ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"],
+                "cluster_fingerprint": "fp-1",
+            }
+        ]
+        stdout_buf = io.StringIO()
+        with patch.object(
+            ce.requests, "get", return_value=make_mock_response(200, json_data=full_cluster_page)
+        ), contextlib.redirect_stdout(stdout_buf):
+            ce.fetch_existing_clusters("fintech", config=self.cfg, page_size=1, max_pages=2)
+        self.assertIn("WARNING: fetch_existing_clusters reached max_pages=2", stdout_buf.getvalue())
+
+        stdout_posts = io.StringIO()
+        with patch.object(
+            ce.requests, "get", return_value=make_mock_response(200, json_data=[self.posts[0]])
+        ), contextlib.redirect_stdout(stdout_posts):
+            ce.fetch_raw_posts("fintech", page_size=1, max_pages=2, config=self.cfg)
+        self.assertIn("WARNING: fetch_raw_posts reached max_pages=2", stdout_posts.getvalue())
+
+        def fake_get(url, headers=None, params=None, timeout=None):
+            if "problem_statements" in url:
+                return make_mock_response(200, json_data=[])
+            return make_mock_response(200, json_data=self.posts)
+
+        stdout_dry = io.StringIO()
+        with patch.object(ce.requests, "get", side_effect=fake_get), patch.object(
+            ce.requests, "post"
+        ) as mock_post, patch.object(ce, "get_config", return_value=self.cfg), contextlib.redirect_stdout(stdout_dry):
+            ce.main(["--domain", "devtools", "--batch-size", "1", "--dry-run"])
+        self.assertEqual(mock_post.call_count, 0)
+        logs = stdout_dry.getvalue()
+        self.assertIn("2 batch(es)", logs)
+        self.assertIn("[DRY-RUN]", logs)
 
 
 if __name__ == "__main__":

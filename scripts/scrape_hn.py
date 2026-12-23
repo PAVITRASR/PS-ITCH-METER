@@ -6,13 +6,14 @@ Pulls real posts matching domain keywords from HN's Algolia Search API
 
 import argparse
 import sys
+import time
 import requests
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 try:
-    from env_config import load_required_env
+    from env_config import configure_utf8_stdio, load_required_env
 except ImportError:
-    from scripts.env_config import load_required_env
+    from scripts.env_config import configure_utf8_stdio, load_required_env
 
 # ---- CONFIG ----
 REQUIRED_ENV = ("SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY")
@@ -81,6 +82,8 @@ DOMAIN_KEYWORDS = {
 KEYWORDS = DOMAIN_KEYWORDS[DOMAIN]
 
 HN_SEARCH_URL = "https://hn.algolia.com/api/v1/search"
+HTTP_MAX_RETRIES = 2
+HTTP_BACKOFF_SECONDS = 1.0
 
 
 def _normalize_domain(raw_domain):
@@ -108,19 +111,87 @@ def parse_args(argv=None):
             f"supported: {', '.join(sorted(DOMAIN_KEYWORDS.keys()))})."
         ),
     )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Fetch and deduplicate Hacker News posts without inserting into Supabase.",
+    )
     return parser.parse_args(argv)
 
 
+def _request_with_retry(
+    method,
+    url,
+    *,
+    operation,
+    max_retries=HTTP_MAX_RETRIES,
+    backoff_seconds=HTTP_BACKOFF_SECONDS,
+    **kwargs,
+):
+    """Execute HTTP GET/POST with bounded retries for transient 429, 5xx, and network errors."""
+    max_attempts = max(1, 1 + max_retries)
+    request_fn = requests.get if method == "GET" else requests.post
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            resp = request_fn(url, **kwargs)
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            if attempt >= max_attempts:
+                raise
+            delay = backoff_seconds * attempt
+            print(
+                f"  {operation} transient network error ({type(exc).__name__}; "
+                f"attempt {attempt}/{max_attempts}); retrying in {delay:.1f}s..."
+            )
+            if delay > 0:
+                time.sleep(delay)
+            continue
+
+        status = getattr(resp, "status_code", 200)
+        if status == 429 or (500 <= status < 600):
+            if attempt >= max_attempts:
+                return resp
+            delay = backoff_seconds * attempt
+            if status == 429:
+                retry_after = (getattr(resp, "headers", None) or {}).get("retry-after")
+                if retry_after is not None:
+                    try:
+                        parsed_wait = float(str(retry_after).strip())
+                        if parsed_wait >= 0:
+                            delay = min(30.0, parsed_wait)
+                    except ValueError:
+                        pass
+            print(
+                f"  {operation} returned HTTP {status} "
+                f"(attempt {attempt}/{max_attempts}); retrying in {delay:.1f}s..."
+            )
+            if delay > 0:
+                time.sleep(delay)
+            continue
+
+        return resp
+
+    raise RuntimeError(f"{operation} failed after {max_attempts} attempt(s).")
+
+
 def fetch_hn_posts(query, days_back=180, hits_per_page=50):
-    """Fetch HN posts matching a query from the last N days."""
-    since_timestamp = int((datetime.now() - timedelta(days=days_back)).timestamp())
+    """Fetch HN posts matching a query from the last N days (UTC)."""
+    since_timestamp = int(
+        (datetime.now(timezone.utc) - timedelta(days=days_back)).timestamp()
+    )
     params = {
         "query": query,
         "tags": "story",
         "numericFilters": f"created_at_i>{since_timestamp}",
         "hitsPerPage": hits_per_page,
     }
-    resp = requests.get(HN_SEARCH_URL, params=params, timeout=15)
+    resp = _request_with_retry(
+        "GET",
+        HN_SEARCH_URL,
+        operation=f"HN search ({query})",
+        params=params,
+        timeout=15,
+    )
     resp.raise_for_status()
     return resp.json().get("hits", [])
 
@@ -130,32 +201,59 @@ def get_config():
     return load_required_env(REQUIRED_ENV)
 
 
-def deduplicate_rows_by_raw_id(rows):
-    """Deduplicate raw_post rows within a batch by raw_id while preserving order."""
+def partition_rows_by_raw_id(rows):
+    """Partition rows into unique valid rows plus separate duplicate and missing raw_id counts."""
     deduped = []
     seen_raw_ids = set()
-    removed = 0
+    duplicates = 0
+    missing = 0
 
     for row in rows:
         raw_id = row.get("raw_id")
         key = str(raw_id).strip() if raw_id is not None else ""
         if not key:
-            removed += 1
+            missing += 1
             continue
         if key in seen_raw_ids:
-            removed += 1
+            duplicates += 1
             continue
         seen_raw_ids.add(key)
         deduped.append(row)
 
-    return deduped, removed
+    return deduped, duplicates, missing
 
 
-def insert_into_supabase(rows, config=None):
+def deduplicate_rows_by_raw_id(rows):
+    """Deduplicate raw_post rows within a batch by raw_id while preserving order."""
+    deduped, duplicates, missing = partition_rows_by_raw_id(rows)
+    return deduped, duplicates + missing
+
+
+def insert_into_supabase(rows, config=None, dry_run=False):
     """Insert deduplicated rows into Supabase raw_posts via PostgREST, skipping DB duplicates."""
-    unique_rows, removed = deduplicate_rows_by_raw_id(rows)
+    unique_rows, duplicate_count, missing_count = partition_rows_by_raw_id(rows)
+    total_removed = duplicate_count + missing_count
     if not unique_rows:
-        return {"attempted": 0, "deduped_in_batch": removed, "status_code": None}
+        return {
+            "attempted": 0,
+            "deduped_in_batch": total_removed,
+            "duplicate_raw_ids": duplicate_count,
+            "missing_raw_ids": missing_count,
+            "status_code": None,
+        }
+
+    if dry_run:
+        print(
+            f"  [DRY-RUN] Would submit {len(unique_rows)} unique rows "
+            f"(duplicate raw_ids skipped: {duplicate_count}, missing raw_id skipped: {missing_count})"
+        )
+        return {
+            "attempted": len(unique_rows),
+            "deduped_in_batch": total_removed,
+            "duplicate_raw_ids": duplicate_count,
+            "missing_raw_ids": missing_count,
+            "status_code": None,
+        }
 
     cfg = config or get_config()
     supabase_url = cfg["SUPABASE_URL"].rstrip("/")
@@ -167,22 +265,31 @@ def insert_into_supabase(rows, config=None):
         "Content-Type": "application/json",
         "Prefer": "resolution=ignore-duplicates",  # skip rows with duplicate raw_id
     }
-    resp = requests.post(url, headers=headers, json=unique_rows, timeout=30)
+    resp = _request_with_retry(
+        "POST",
+        url,
+        operation="Supabase POST raw_posts",
+        headers=headers,
+        json=unique_rows,
+        timeout=30,
+    )
     if resp.status_code not in (200, 201, 204):
         raise RuntimeError(f"Insert failed ({resp.status_code}): {resp.text[:300]}")
 
     print(
         f"  Processed {len(unique_rows)} unique rows "
-        f"(in-batch deduped: {removed}; DB conflicts ignored)"
+        f"(duplicate raw_ids skipped: {duplicate_count}, missing raw_id skipped: {missing_count}; DB conflicts ignored)"
     )
     return {
         "attempted": len(unique_rows),
-        "deduped_in_batch": removed,
+        "deduped_in_batch": total_removed,
+        "duplicate_raw_ids": duplicate_count,
+        "missing_raw_ids": missing_count,
         "status_code": resp.status_code,
     }
 
 
-def run_scrape_pipeline(domain=DOMAIN, config=None):
+def run_scrape_pipeline(domain=DOMAIN, config=None, dry_run=False):
     """Scrape Hacker News posts for the selected domain and insert into raw_posts."""
     normalized_domain = (domain or "").strip().lower()
     if normalized_domain not in DOMAIN_KEYWORDS:
@@ -191,15 +298,17 @@ def run_scrape_pipeline(domain=DOMAIN, config=None):
             f"Unsupported domain {domain!r}. Supported domains: {supported}."
         )
 
-    cfg = config or get_config()
+    cfg = config if (config is not None or dry_run) else get_config()
     keywords = DOMAIN_KEYWORDS[normalized_domain]
     total_fetched = 0
     total_attempted = 0
-    total_deduped = 0
+    total_duplicates = 0
+    total_missing_raw_ids = 0
     seen_run_raw_ids = set()
 
+    mode_label = " [DRY-RUN]" if dry_run else ""
     print(
-        f"Scraping Hacker News for domain '{normalized_domain}' "
+        f"Scraping Hacker News for domain '{normalized_domain}'{mode_label} "
         f"({len(keywords)} keyword(s))..."
     )
 
@@ -215,8 +324,11 @@ def run_scrape_pipeline(domain=DOMAIN, config=None):
                 continue  # skip comments-only hits with no title
 
             raw_id = str(hit.get("objectID") or "").strip()
-            if not raw_id or raw_id in seen_run_raw_ids:
-                total_deduped += 1
+            if not raw_id:
+                total_missing_raw_ids += 1
+                continue
+            if raw_id in seen_run_raw_ids:
+                total_duplicates += 1
                 continue
             seen_run_raw_ids.add(raw_id)
 
@@ -233,40 +345,51 @@ def run_scrape_pipeline(domain=DOMAIN, config=None):
             })
 
         total_fetched += len(hits)
-        stats = insert_into_supabase(rows, config=cfg)
+        stats = insert_into_supabase(rows, config=cfg, dry_run=dry_run)
         total_attempted += stats["attempted"]
-        total_deduped += stats["deduped_in_batch"]
+        total_duplicates += stats["duplicate_raw_ids"]
+        total_missing_raw_ids += stats["missing_raw_ids"]
 
     return {
         "domain": normalized_domain,
+        "dry_run": dry_run,
         "total_fetched": total_fetched,
         "total_attempted": total_attempted,
-        "total_deduped": total_deduped,
+        "total_deduped": total_duplicates,
+        "total_missing_raw_ids": total_missing_raw_ids,
     }
 
 
 def main(argv=None):
+    configure_utf8_stdio()
     args = parse_args(argv)
 
-    try:
-        config = get_config()
-    except RuntimeError as exc:
-        print(f"Configuration error: {exc}", file=sys.stderr)
-        raise SystemExit(1)
+    config = None
+    if not args.dry_run:
+        try:
+            config = get_config()
+        except RuntimeError as exc:
+            print(f"Configuration error: {exc}", file=sys.stderr)
+            raise SystemExit(1)
 
     try:
-        summary = run_scrape_pipeline(domain=args.domain, config=config)
+        summary = run_scrape_pipeline(
+            domain=args.domain, config=config, dry_run=args.dry_run
+        )
     except (requests.RequestException, RuntimeError, ValueError) as exc:
         print(f"Ingestion failed: {exc}", file=sys.stderr)
         raise SystemExit(1)
 
+    verb = "previewed (dry-run)" if summary["dry_run"] else "submitted"
     print(
         f"\nDone (domain '{summary['domain']}'). "
         f"Hits fetched: {summary['total_fetched']}, "
-        f"unique rows submitted: {summary['total_attempted']}, "
-        f"duplicates skipped in-memory: {summary['total_deduped']}."
+        f"unique rows {verb}: {summary['total_attempted']}, "
+        f"duplicate raw_ids skipped in-memory: {summary['total_deduped']}, "
+        f"missing raw_id hits skipped: {summary['total_missing_raw_ids']}."
     )
-    print("Check your Supabase 'raw_posts' table to confirm.")
+    if not summary["dry_run"]:
+        print("Check your Supabase 'raw_posts' table to confirm.")
 
 
 if __name__ == "__main__":

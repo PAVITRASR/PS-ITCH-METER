@@ -1,14 +1,14 @@
 """
 Clustering + enrichment script for Problem Statement Itch Meter.
 
-Reads raw_posts from Supabase, sends batches to Gemini (free tier) to:
+Reads raw_posts from Supabase, sends batches to the Groq API (openai/gpt-oss-120b) to:
 1. Cluster similar complaints into distinct problem statements
 2. Enrich each cluster with gap, existing solutions, affected users, scope
 
 Writes results into `problem_statements` table, linked back to source posts.
 
 Anti-hallucination design:
-- The model is only ever shown REAL post titles/urls/points it must ground on
+- The model is only ever shown REAL post titles/metrics it must ground on
 - It's explicitly told to say "unknown" rather than invent facts
 - Every output problem statement carries source_post_ids back to raw_posts
 """
@@ -24,14 +24,15 @@ import requests
 from datetime import datetime, timedelta, timezone
 
 try:
-    from env_config import load_required_env
+    from env_config import configure_utf8_stdio, load_required_env
 except ImportError:
-    from scripts.env_config import load_required_env
+    from scripts.env_config import configure_utf8_stdio, load_required_env
 
 # ---- CONFIG ----
 REQUIRED_ENV = ("SUPABASE_URL", "SUPABASE_SERVICE_ROLE_KEY", "GROQ_API_KEY")
 
 DOMAIN = "fintech"
+DEFAULT_BATCH_SIZE = 40
 GROQ_MODEL = "openai/gpt-oss-120b"
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 
@@ -182,6 +183,12 @@ def fetch_existing_clusters(domain, config=None, page_size=200, max_pages=50):
 
         if len(batch) < page_size:
             break
+        if page == max_pages - 1:
+            print(
+                f"  WARNING: fetch_existing_clusters reached max_pages={max_pages} "
+                f"(loaded {len(existing_fingerprints)} clusters across {max_pages * page_size} rows); "
+                f"additional clusters may be truncated."
+            )
 
     return existing_fingerprints, clustered_post_ids
 
@@ -237,20 +244,26 @@ def fetch_raw_posts(domain, limit=None, page_size=100, max_pages=50, config=None
                 break
         if len(batch) < current_limit:
             break
+        if page == max_pages - 1 and (remaining is None or remaining > 0):
+            print(
+                f"  WARNING: fetch_raw_posts reached max_pages={max_pages} "
+                f"(loaded {len(all_posts)} posts for domain '{domain}'); "
+                f"additional unclustered posts may be truncated."
+            )
 
     return all_posts
 
 
 def build_prompt(posts, domain=DOMAIN):
-    """Construct the anti-hallucination clustering + enrichment prompt."""
+    """Construct the anti-hallucination clustering + enrichment prompt without exposing UUIDs or URLs."""
     posts_block = "\n".join(
-        f"[{i}] id={p['id']} | title=\"{p['title']}\" | points={p['points']} | "
-        f"comments={p['num_comments']} | url={p['url']}"
+        f"[{i}] title=\"{p.get('title', '')}\" | points={p.get('points', 0)} | "
+        f"comments={p.get('num_comments', 0)}"
         for i, p in enumerate(posts)
     )
 
     return f"""You are analyzing REAL posts scraped from Hacker News about the "{domain}" domain.
-Below is a numbered list of real posts with their database IDs.
+Below is a numbered list of real posts.
 
 STRICT RULES:
 - Base every statement ONLY on the posts given below. Do not invent problems, competitors, or facts not present in these posts.
@@ -269,7 +282,7 @@ For each cluster you find, output a JSON object with these exact fields:
 - "affected_users": who is affected, inferred from who is posting/discussing (or "unknown")
 - "scope_estimate": one of "weekend", "semester", or "funded-team" — your best estimate of how big a project solving this would be
 - "confidence": "low" if only 1 source post, "medium" if 2-3, "high" if 4+
-- "source_indices": list of the [N] index numbers of posts used for this cluster (referencing the numbers above, NOT the ids directly)
+- "source_indices": list of the [N] index numbers of posts used for this cluster (referencing the numbers above)
 
 Respond with ONLY a JSON object of the form {{"clusters": [ ... ]}}, where each element of the "clusters" array is an object with the fields described above. No other text, no markdown fences."""
 
@@ -515,7 +528,32 @@ def call_groq_with_telemetry(
 
     max_attempts = max(1, 1 + max_retries)
     for attempt in range(1, max_attempts + 1):
-        resp = requests.post(GROQ_URL, headers=headers, json=body, timeout=60)
+        try:
+            resp = requests.post(GROQ_URL, headers=headers, json=body, timeout=60)
+        except (requests.Timeout, requests.ConnectionError) as exc:
+            if attempt >= max_attempts:
+                raise
+            delay = min(max_wait_seconds, GROQ_FALLBACK_BACKOFF_SECONDS * attempt)
+            print(
+                f"  Groq transient network error ({type(exc).__name__}, "
+                f"attempt={attempt}/{max_attempts}); waiting {delay:.1f}s before retry..."
+            )
+            if delay > 0:
+                time.sleep(delay)
+            continue
+
+        if 500 <= resp.status_code < 600:
+            if attempt < max_attempts:
+                delay = min(max_wait_seconds, GROQ_FALLBACK_BACKOFF_SECONDS * attempt)
+                print(
+                    f"  Groq transient server error (HTTP {resp.status_code}, "
+                    f"attempt={attempt}/{max_attempts}); waiting {delay:.1f}s before retry..."
+                )
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+            resp.raise_for_status()
+
         if resp.status_code == 429:
             info = _classify_groq_429(resp)
             limit_type = info["limit_type"]
@@ -696,7 +734,6 @@ def compute_itch_score(source_posts):
     raw_score = total_engagement * (0.5 + 0.5 * source_diversity_multiplier)
 
     # Normalize to a friendlier 0-100 scale (log-ish compression so outliers don't dominate)
-    import math
     normalized = min(100, round(10 * math.log10(raw_score + 1) * 5, 1))
     return normalized
 
@@ -836,11 +873,18 @@ def insert_problem_statements(
     }
 
 
-def run_clustering_pipeline(domain=DOMAIN, batch_size=60, config=None):
+def run_clustering_pipeline(
+    domain=DOMAIN,
+    batch_size=DEFAULT_BATCH_SIZE,
+    config=None,
+    dry_run=False,
+):
     """Fetch unclustered raw posts across pages and enrich/upsert in bounded batches."""
     domain = (domain or "").strip().lower()
     if not domain:
         raise ValueError("Domain must be a non-empty string.")
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError("batch_size must be a positive integer.")
     cfg = config or get_config()
     existing_fingerprints, clustered_post_ids = fetch_existing_clusters(
         domain, config=cfg
@@ -850,6 +894,7 @@ def run_clustering_pipeline(domain=DOMAIN, batch_size=60, config=None):
     if not all_posts:
         print("No posts found — run the scraper first.")
         return {
+            "dry_run": dry_run,
             "total_posts": 0,
             "already_clustered_skipped": 0,
             "unclustered_processed": 0,
@@ -871,10 +916,28 @@ def run_clustering_pipeline(domain=DOMAIN, batch_size=60, config=None):
     if not unclustered_posts:
         print("All fetched raw posts are already clustered — nothing to insert.")
         return {
+            "dry_run": dry_run,
             "total_posts": len(all_posts),
             "already_clustered_skipped": already_clustered,
             "unclustered_processed": 0,
             "batches": 0,
+            "inserted": 0,
+            "skipped_duplicates": 0,
+        }
+
+    planned_batches = math.ceil(len(unclustered_posts) / batch_size)
+    if dry_run:
+        print(
+            f"[DRY-RUN] Would send {len(unclustered_posts)} unclustered post(s) "
+            f"to Groq in {planned_batches} batch(es) (batch_size={batch_size}) "
+            f"without modifying Supabase."
+        )
+        return {
+            "dry_run": True,
+            "total_posts": len(all_posts),
+            "already_clustered_skipped": already_clustered,
+            "unclustered_processed": len(unclustered_posts),
+            "batches": planned_batches,
             "inserted": 0,
             "skipped_duplicates": 0,
         }
@@ -967,6 +1030,7 @@ def run_clustering_pipeline(domain=DOMAIN, batch_size=60, config=None):
                         time.sleep(cooldown)
 
     return {
+        "dry_run": False,
         "total_posts": len(all_posts),
         "already_clustered_skipped": already_clustered,
         "unclustered_processed": len(unclustered_posts),
@@ -984,6 +1048,19 @@ def _parse_non_empty_domain(raw_domain):
     return normalized
 
 
+def _parse_positive_batch_size(raw_value):
+    """Validate --batch-size as a positive integer."""
+    try:
+        parsed = int(raw_value)
+    except (TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(
+            f"batch-size must be a positive integer, got {raw_value!r}."
+        ) from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("batch-size must be >= 1.")
+    return parsed
+
+
 def parse_args(argv=None):
     """Parse CLI arguments for clustering and enrichment."""
     parser = argparse.ArgumentParser(
@@ -995,10 +1072,22 @@ def parse_args(argv=None):
         type=_parse_non_empty_domain,
         help=f"Target domain slug (default: {DOMAIN}).",
     )
+    parser.add_argument(
+        "--batch-size",
+        default=DEFAULT_BATCH_SIZE,
+        type=_parse_positive_batch_size,
+        help=f"Number of unclustered posts per Groq batch (default: {DEFAULT_BATCH_SIZE}).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview unclustered post/batch counts without calling Groq or writing to Supabase.",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv=None):
+    configure_utf8_stdio()
     args = parse_args(argv)
 
     try:
@@ -1008,13 +1097,19 @@ def main(argv=None):
         raise SystemExit(1)
 
     try:
-        summary = run_clustering_pipeline(domain=args.domain, config=config)
+        summary = run_clustering_pipeline(
+            domain=args.domain,
+            batch_size=args.batch_size,
+            config=config,
+            dry_run=args.dry_run,
+        )
     except (requests.RequestException, json.JSONDecodeError, RuntimeError, ValueError) as exc:
         print(f"Clustering pipeline failed: {exc}", file=sys.stderr)
         raise SystemExit(1)
 
+    prefix = "[DRY-RUN] " if summary.get("dry_run") else ""
     print(
-        f"\nDone (domain '{args.domain}'). "
+        f"\n{prefix}Done (domain '{args.domain}'). "
         f"Processed {summary['unclustered_processed']} unclustered posts in "
         f"{summary['batches']} batch(es); inserted {summary['inserted']} clusters, "
         f"skipped {summary['already_clustered_skipped']} already-clustered posts and "

@@ -15,3 +15,6 @@ gemini (google ai studio).txt
 # Python
 __pycache__/
 *.pyc
+
+# Supabase CLI temporary artifacts
+supabase/.temp/
