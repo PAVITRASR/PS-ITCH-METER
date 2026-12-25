@@ -1,10 +1,93 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import DomainFavicon from "@/components/DomainFavicon";
 import ItchMeter from "@/components/ItchMeter";
 import { ANALYSIS_STATUS_META, GAP_VERDICT_HEADING } from "@/lib/analysisUi";
 import type { AnalysisResult } from "@/lib/evidence/types";
 import { formatDisplayHost, safeHttpUrl } from "@/lib/urlUtils";
+
+function buildMarkdownSummary(
+  result: AnalysisResult,
+  statement?: string | null
+): string {
+  const verdictLabel = VERDICT_BADGE_META[result.gap_verdict].label;
+  const statusLabel = ANALYSIS_STATUS_META[result.status].label;
+  const domainText =
+    result.classification.domain_label || result.classification.domain;
+  const scoreText =
+    result.itch_score !== null && !Number.isNaN(result.itch_score)
+      ? `${Math.round(result.itch_score)}/100`
+      : "N/A";
+
+  const citedUrls = new Set<string>();
+  const citedLines: string[] = [];
+  const pushUrl = (rawUrl: string, title?: string) => {
+    const safe = safeHttpUrl(rawUrl);
+    if (!safe || citedUrls.has(safe)) return;
+    citedUrls.add(safe);
+    citedLines.push(title ? `- [${title}](${safe})` : `- ${safe}`);
+  };
+
+  for (const item of result.user_experience_evidence) {
+    pushUrl(item.url, item.title);
+  }
+  for (const item of result.authoritative_evidence) {
+    pushUrl(item.url, item.title);
+  }
+  for (const sol of result.existing_solution_items ?? []) {
+    for (const u of sol.source_urls) pushUrl(u, sol.name);
+  }
+  for (const pain of result.unmet_pain_items ?? []) {
+    for (const u of pain.source_urls) pushUrl(u, pain.theme);
+  }
+
+  const lines = [
+    "## PS ITCH METER — Analysis Summary",
+    ...(statement ? [`**Problem Statement:** ${statement.trim()}`] : []),
+    `**Verdict:** ${verdictLabel}`,
+    `**Domain / Geography:** ${domainText} · ${result.classification.geographic_context} (Confidence: ${result.classification.confidence})`,
+    `**UX Itch Score:** ${scoreText} — ${result.itch_score_note}`,
+    `**Evidence Status:** ${statusLabel}`,
+    `**Gap Assessment:** ${result.gap_explanation}`,
+    `**Existing Solutions:** ${result.existing_solutions}`,
+    `**Affected Users:** ${result.affected_users}`,
+  ];
+
+  if (citedLines.length > 0) {
+    lines.push("", "### Cited Sources", ...citedLines);
+  }
+
+  return lines.join("\n");
+}
+
+async function copyTextWithFallback(text: string): Promise<boolean> {
+  if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fall through to execCommand fallback
+    }
+  }
+  if (typeof document === "undefined") return false;
+  const textarea = document.createElement("textarea");
+  textarea.value = text;
+  textarea.setAttribute("readonly", "");
+  textarea.style.position = "fixed";
+  textarea.style.left = "-9999px";
+  document.body.appendChild(textarea);
+  textarea.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch {
+    ok = false;
+  } finally {
+    document.body.removeChild(textarea);
+  }
+  return ok;
+}
 
 const COVERAGE_BADGE_LABEL: Record<
   "direct" | "adjacent" | "open_source",
@@ -46,10 +129,25 @@ function SourceHostChip({ rawUrl }: { rawUrl: string }) {
 
 export default function AnalysisSummary({
   result,
+  statement,
 }: {
   result: AnalysisResult;
+  statement?: string | null;
 }) {
+  const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "failed">("idle");
   const currentStatus = ANALYSIS_STATUS_META[result.status];
+
+  useEffect(() => {
+    if (copyStatus === "idle") return;
+    const timer = window.setTimeout(() => setCopyStatus("idle"), 2000);
+    return () => window.clearTimeout(timer);
+  }, [copyStatus]);
+
+  const handleCopySummary = async () => {
+    const markdown = buildMarkdownSummary(result, statement);
+    const ok = await copyTextWithFallback(markdown);
+    setCopyStatus(ok ? "copied" : "failed");
+  };
 
   if (result.status === "ambiguous") {
     return (
@@ -131,6 +229,28 @@ export default function AnalysisSummary({
                 >
                   {result.classification.domain_label || result.classification.domain}
                 </span>
+                <button
+                  type="button"
+                  onClick={() => void handleCopySummary()}
+                  aria-live="polite"
+                  className="px-3 py-1 rounded-full font-sans text-[13px] font-medium border border-black/15 transition-all duration-200 hover:border-black/30 hover:bg-black/[0.03] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+                  style={{
+                    background:
+                      copyStatus === "copied" ? "var(--ink)" : "var(--paper)",
+                    color:
+                      copyStatus === "copied"
+                        ? "var(--paper-raised)"
+                        : copyStatus === "failed"
+                          ? "var(--itch-high)"
+                          : "var(--ink)",
+                  }}
+                >
+                  {copyStatus === "copied"
+                    ? "Copied"
+                    : copyStatus === "failed"
+                      ? "Copy failed"
+                      : "Copy summary"}
+                </button>
               </div>
             </div>
 

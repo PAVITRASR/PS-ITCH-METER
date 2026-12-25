@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, type KeyboardEvent } from "react";
 import {
   MAX_STATEMENT_LENGTH,
   MIN_STATEMENT_LENGTH,
@@ -53,9 +53,13 @@ export default function AnalyzerForm({
   const coolingDown =
     isRateLimited && retrySecondsLeft !== null && retrySecondsLeft > 0;
   const overLimit = validation.trimmedLength > MAX_STATEMENT_LENGTH;
+  const nearLimit =
+    !overLimit &&
+    validation.trimmedLength >= Math.floor(MAX_STATEMENT_LENGTH * 0.9);
   const disabled = loading || !validation.valid || coolingDown;
 
   const [elapsedMs, setElapsedMs] = useState(0);
+  const [confirmingClear, setConfirmingClear] = useState(false);
 
   useEffect(() => {
     if (!loading) return;
@@ -66,12 +70,37 @@ export default function AnalyzerForm({
     return () => window.clearInterval(timer);
   }, [loading]);
 
+  useEffect(() => {
+    if (!confirmingClear) return;
+    const timer = window.setTimeout(() => {
+      setConfirmingClear(false);
+    }, 3000);
+    return () => window.clearTimeout(timer);
+  }, [confirmingClear]);
+
   const activeStep = loading ? getEstimatedStepIndex(elapsedMs) : 0;
   const elapsedSeconds = loading ? (elapsedMs / 1000).toFixed(1) : "0.0";
 
   const handleSubmit = () => {
+    setConfirmingClear(false);
     setElapsedMs(0);
     onSubmit();
+  };
+
+  const handleClearClick = () => {
+    if (!confirmingClear) {
+      setConfirmingClear(true);
+      return;
+    }
+    setConfirmingClear(false);
+    onClear();
+  };
+
+  const handleTextareaKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && !disabled) {
+      e.preventDefault();
+      handleSubmit();
+    }
   };
 
   return (
@@ -90,9 +119,13 @@ export default function AnalyzerForm({
           Test your own problem statement
         </label>
         <span
-          className="text-[13px] font-mono tabular-nums"
+          className="text-[13px] font-mono tabular-nums font-medium"
           style={{
-            color: overLimit ? "var(--itch-high)" : "var(--ink-soft)",
+            color: overLimit
+              ? "var(--itch-high)"
+              : nearLimit
+                ? "var(--itch-mid)"
+                : "var(--ink-soft)",
           }}
         >
           {validation.trimmedLength} / {MAX_STATEMENT_LENGTH} characters (min{" "}
@@ -110,6 +143,8 @@ export default function AnalyzerForm({
         id="analyzer-statement-input"
         value={statement}
         onChange={(e) => onChange(e.target.value)}
+        onKeyDown={handleTextareaKeyDown}
+        aria-keyshortcuts="Control+Enter Meta+Enter"
         placeholder="e.g. Small business owners struggle to reconcile payments across multiple processors..."
         rows={4}
         aria-describedby="analyzer-validation-hint"
@@ -126,14 +161,24 @@ export default function AnalyzerForm({
             type="button"
             onClick={handleSubmit}
             disabled={disabled}
-            className="px-5 py-2.5 rounded-full text-sm font-medium transition-all duration-200 hover:opacity-90 hover:shadow-sm disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-full text-sm font-medium transition-all duration-200 hover:opacity-90 hover:shadow-sm disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
             style={{ background: "var(--ink)", color: "var(--paper-raised)" }}
           >
-            {loading
-              ? "Classifying & checking domain sources…"
-              : coolingDown
-                ? `Wait ${retrySecondsLeft}s before retrying`
-                : "Analyze Domain & Evidence"}
+            <span>
+              {loading
+                ? "Classifying & checking domain sources…"
+                : coolingDown
+                  ? `Wait ${retrySecondsLeft}s before retrying`
+                  : "Analyze Domain & Evidence"}
+            </span>
+            {!loading && !coolingDown && (
+              <kbd
+                aria-hidden="true"
+                className="hidden sm:inline-block font-mono text-[13px] opacity-80 border border-white/25 rounded px-1.5 py-0.5 leading-none"
+              >
+                Ctrl+↵
+              </kbd>
+            )}
           </button>
 
           {loading && onCancel && (
@@ -150,11 +195,23 @@ export default function AnalyzerForm({
           {hasResult && !loading && (
             <button
               type="button"
-              onClick={onClear}
-              className="text-[13px] font-medium underline underline-offset-4 decoration-1 rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
-              style={{ color: "var(--ink-soft)" }}
+              onClick={handleClearClick}
+              className={`text-[13px] font-medium transition-colors rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] ${
+                confirmingClear
+                  ? "px-3.5 py-1.5 border font-semibold"
+                  : "underline underline-offset-4 decoration-1 px-1 py-1"
+              }`}
+              style={
+                confirmingClear
+                  ? {
+                      borderColor: "var(--itch-high)",
+                      color: "var(--itch-high)",
+                      background: "var(--paper)",
+                    }
+                  : { color: "var(--ink-soft)" }
+              }
             >
-              Clear results
+              {confirmingClear ? "Confirm clear?" : "Clear results"}
             </button>
           )}
         </div>

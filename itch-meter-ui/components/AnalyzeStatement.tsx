@@ -72,7 +72,7 @@ export default function AnalyzeStatement() {
 
           <ClassificationBar result={result} />
 
-          <AnalysisSummary result={result} />
+          <AnalysisSummary result={result} statement={analyzedStatement} />
 
           {result.status !== "ambiguous" && (
             <>

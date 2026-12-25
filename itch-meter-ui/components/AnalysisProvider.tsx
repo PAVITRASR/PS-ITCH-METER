@@ -90,6 +90,21 @@ export function AnalysisProvider({ children }: { children: ReactNode }) {
     };
   }, []);
 
+  const shouldProtectNavigation =
+    loading || statement.trim().length > 0 || result !== null;
+
+  useEffect(() => {
+    if (!shouldProtectNavigation) return;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => {
+      window.removeEventListener("beforeunload", handleBeforeUnload);
+    };
+  }, [shouldProtectNavigation]);
+
   const cancelAnalysis = useCallback(() => {
     if (analyzeAbortRef.current) {
       analyzeAbortRef.current.abort();
