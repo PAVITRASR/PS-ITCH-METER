@@ -150,3 +150,19 @@ export function getFaviconUrl(rawUrl: string | null | undefined): string | null 
     return null;
   }
 }
+
+/**
+ * Formats a safe HTTP(S) URL into a concise display hostname (e.g., "reddit.com")
+ * suitable for compact domain link chips instead of full wrapped URLs.
+ */
+export function formatDisplayHost(rawUrl: string | null | undefined): string | null {
+  const safe = safeHttpUrl(rawUrl);
+  if (!safe) return null;
+  try {
+    const host = new URL(safe).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (!host) return null;
+    return host.replace(/^www\./, "");
+  } catch {
+    return null;
+  }
+}

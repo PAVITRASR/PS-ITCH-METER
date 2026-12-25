@@ -1,8 +1,114 @@
 "use client";
 
+import { useState } from "react";
 import DomainFavicon from "@/components/DomainFavicon";
-import { safeHttpUrl } from "@/lib/urlUtils";
+import { formatDisplayHost, safeHttpUrl } from "@/lib/urlUtils";
 import type { AnalysisResult, ValidatedEvidence } from "@/lib/evidence/types";
+
+function EvidenceItemCard({ item }: { item: ValidatedEvidence }) {
+  const [expanded, setExpanded] = useState(false);
+  const href = safeHttpUrl(item.url);
+  const displayHost = formatDisplayHost(href);
+  const detailsId = `evidence-details-${item.id}`;
+
+  return (
+    <li className="pl-4 border-l-2 space-y-2" style={{ borderColor: "var(--line)" }}>
+      <div
+        className="flex flex-wrap items-center gap-2 text-[13px] font-mono tabular-nums"
+        style={{ color: "var(--ink-soft)" }}
+      >
+        <span
+          className="px-2 py-0.5 rounded-full uppercase tracking-wide font-semibold border border-black/10"
+          style={{ background: "var(--paper)", color: "var(--ink)" }}
+        >
+          {item.source_name}
+        </span>
+        <span>{item.source_type.replace(/_/g, " ")}</span>
+        {item.published_at && (
+          <>
+            <span>·</span>
+            <span>{item.published_at.slice(0, 10)}</span>
+          </>
+        )}
+        {item.freshness_note && (
+          <>
+            <span>·</span>
+            <span>{item.freshness_note}</span>
+          </>
+        )}
+      </div>
+
+      <div className="space-y-1.5">
+        {href ? (
+          <a
+            href={href}
+            target="_blank"
+            rel="noopener noreferrer"
+            title={href}
+            className="block text-[16px] sm:text-[17px] font-semibold leading-snug hover:underline underline-offset-2 decoration-1 break-words focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] rounded-sm"
+            style={{ color: "var(--ink)" }}
+          >
+            {item.title}
+          </a>
+        ) : (
+          <h4 className="text-[16px] sm:text-[17px] font-semibold leading-snug break-words">
+            {item.title}
+          </h4>
+        )}
+
+        {href && displayHost && (
+          <div>
+            <a
+              href={href}
+              target="_blank"
+              rel="noopener noreferrer"
+              title={href}
+              className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[13px] font-mono border border-black/10 transition-all duration-200 hover:border-black/25 hover:shadow-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+              style={{ background: "var(--paper)", color: "var(--ink)" }}
+            >
+              <DomainFavicon url={href} />
+              <span>{displayHost}</span>
+              <span aria-hidden="true">↗</span>
+            </a>
+          </div>
+        )}
+      </div>
+
+      <p
+        id={detailsId}
+        className={`text-[15px] leading-relaxed max-w-[70ch] ${
+          expanded ? "" : "line-clamp-2"
+        }`}
+        style={{ color: "var(--ink-soft)" }}
+      >
+        {item.excerpt}
+      </p>
+
+      {expanded && (
+        <p
+          className="text-[14px] leading-relaxed max-w-[70ch] p-3 rounded-lg border border-black/10"
+          style={{ background: "var(--paper)", color: "var(--ink)" }}
+        >
+          <span className="font-semibold">Relevance: </span>
+          {item.relationship}
+        </p>
+      )}
+
+      <div>
+        <button
+          type="button"
+          onClick={() => setExpanded((prev) => !prev)}
+          aria-expanded={expanded}
+          aria-controls={detailsId}
+          className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[13px] font-medium border border-black/10 transition-all duration-200 hover:border-black/25 hover:bg-black/[0.03] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+          style={{ color: "var(--ink)" }}
+        >
+          {expanded ? "Hide details" : "Read details"}
+        </button>
+      </div>
+    </li>
+  );
+}
 
 export function ValidatedEvidenceColumn({
   title,
@@ -17,87 +123,27 @@ export function ValidatedEvidenceColumn({
 }) {
   return (
     <div
-      className="p-5 rounded-lg border text-sm"
+      className="p-6 rounded-xl border border-black/10 text-[15px] transition-all duration-200 hover:border-black/20 hover:shadow-sm"
       style={{
-        borderColor: "var(--line)",
         background: "var(--paper-raised)",
       }}
     >
-      <div className="mb-4 pb-3 border-b" style={{ borderColor: "var(--line)" }}>
-        <h3 className="font-display text-lg">{title}</h3>
-        <p className="text-xs mt-1 leading-relaxed" style={{ color: "var(--ink-soft)" }}>
+      <div className="mb-5 pb-4 border-b border-black/10">
+        <h3 className="font-display text-xl sm:text-2xl font-semibold">{title}</h3>
+        <p className="text-[15px] mt-1.5 leading-relaxed max-w-[70ch]" style={{ color: "var(--ink-soft)" }}>
           {subtitle}
         </p>
       </div>
 
       {items.length === 0 ? (
-        <p className="text-xs leading-relaxed" style={{ color: "var(--ink-soft)" }}>
+        <p className="text-[15px] leading-relaxed max-w-[70ch]" style={{ color: "var(--ink-soft)" }}>
           {emptyText}
         </p>
       ) : (
-        <ul className="space-y-4">
-          {items.map((item) => {
-            const href = safeHttpUrl(item.url);
-            return (
-              <li
-                key={item.id}
-                className="pl-3.5 border-l-2"
-                style={{ borderColor: "var(--line)" }}
-              >
-                <div
-                  className="flex flex-wrap items-center gap-1.5 text-xs font-mono tabular-nums mb-1"
-                  style={{ color: "var(--ink-soft)" }}
-                >
-                  <span className="uppercase tracking-wide font-medium" style={{ color: "var(--ink)" }}>
-                    {item.source_name}
-                  </span>
-                  <span>·</span>
-                  <span>{item.source_type.replace(/_/g, " ")}</span>
-                  {item.published_at && (
-                    <>
-                      <span>·</span>
-                      <span>{item.published_at.slice(0, 10)}</span>
-                    </>
-                  )}
-                  {item.freshness_note && (
-                    <>
-                      <span>·</span>
-                      <span>{item.freshness_note}</span>
-                    </>
-                  )}
-                </div>
-
-                {href ? (
-                  <a
-                    href={href}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-start gap-2 underline underline-offset-2 decoration-1 font-medium break-words focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] rounded-sm"
-                    style={{ color: "var(--ink)" }}
-                  >
-                    <span className="mt-0.5 shrink-0">
-                      <DomainFavicon url={href} />
-                    </span>
-                    <span>{item.title}</span>
-                  </a>
-                ) : (
-                  <span className="font-medium break-words">{item.title}</span>
-                )}
-
-                <p
-                  className="text-xs mt-1.5 leading-relaxed"
-                  style={{ color: "var(--ink-soft)" }}
-                >
-                  {item.excerpt}
-                </p>
-
-                <p className="text-xs mt-1.5" style={{ color: "var(--ink)" }}>
-                  <span className="font-medium">Relevance: </span>
-                  {item.relationship}
-                </p>
-              </li>
-            );
-          })}
+        <ul className="space-y-5">
+          {items.map((item) => (
+            <EvidenceItemCard key={item.id} item={item} />
+          ))}
         </ul>
       )}
     </div>

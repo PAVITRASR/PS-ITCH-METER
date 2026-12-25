@@ -10,7 +10,7 @@ import ItchMeter from "@/components/ItchMeter";
 import SourceRegistryView from "@/components/SourceRegistryView";
 import { COVERAGE_TIER_LABEL } from "@/lib/analysisUi";
 import { getSourceById, SOURCE_REGISTRY } from "@/lib/evidence/registry";
-import { safeHttpUrl } from "@/lib/urlUtils";
+import { formatDisplayHost, safeHttpUrl } from "@/lib/urlUtils";
 
 type ExplorerTab = "accepted" | "rejected" | "audit" | "coverage";
 
@@ -54,23 +54,20 @@ export default function EvidenceExplorerPage() {
     [];
 
   return (
-    <main className="max-w-6xl mx-auto px-4 sm:px-6 py-10 space-y-10">
-      <div
-        className="flex flex-col md:flex-row md:items-end justify-between gap-4 border-b pb-6"
-        style={{ borderColor: "var(--line)" }}
-      >
+    <main className="max-w-7xl mx-auto px-6 lg:px-8 py-10 space-y-10">
+      <div className="flex flex-col md:flex-row md:items-end justify-between gap-5 border-b border-black/10 pb-6">
         <div>
           <p
-            className="text-xs uppercase tracking-wider mb-2"
+            className="text-[13px] uppercase tracking-wider font-medium mb-2"
             style={{ color: "var(--ink-soft)" }}
           >
             Session Pipeline Audit &amp; Source Registry
           </p>
-          <h1 className="font-display text-3xl sm:text-4xl leading-tight">
+          <h1 className="font-display text-3xl sm:text-4xl leading-tight font-semibold">
             Evidence Explorer
           </h1>
           <p
-            className="text-sm sm:text-base max-w-2xl mt-2"
+            className="text-[15px] sm:text-base leading-relaxed max-w-[70ch] mt-2.5"
             style={{ color: "var(--ink-soft)" }}
           >
             Inspect accepted evidence, rejected candidate samples, per-source retrieval logs, geographic exclusions, and the active source registry.
@@ -79,7 +76,7 @@ export default function EvidenceExplorerPage() {
 
         <Link
           href="/analyze"
-          className="px-4 py-2 rounded-full text-sm font-medium shrink-0 self-start md:self-auto focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+          className="px-4 py-2 rounded-full text-sm font-medium shrink-0 self-start md:self-auto transition-all duration-200 hover:opacity-90 hover:shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
           style={{ background: "var(--ink)", color: "var(--paper-raised)" }}
         >
           {result ? "Back to Analyze a Problem" : "Analyze a Problem"}
@@ -90,17 +87,16 @@ export default function EvidenceExplorerPage() {
         <div className="space-y-10">
           <section
             aria-label="No session analysis available"
-            className="p-6 sm:p-8 rounded-lg border space-y-3"
+            className="p-6 sm:p-8 rounded-xl border border-black/10 space-y-3.5"
             style={{
-              borderColor: "var(--line)",
               background: "var(--paper-raised)",
             }}
           >
-            <h2 className="font-display text-2xl">
+            <h2 className="font-display text-2xl font-semibold">
               No live analysis in this session yet
             </h2>
             <p
-              className="text-sm max-w-2xl leading-relaxed"
+              className="text-[15px] max-w-[70ch] leading-relaxed"
               style={{ color: "var(--ink-soft)" }}
             >
               Evidence Explorer inspects the latest live analysis without storing results in the database. Run an analysis in{" "}
@@ -116,7 +112,7 @@ export default function EvidenceExplorerPage() {
             <div className="pt-1">
               <Link
                 href="/analyze"
-                className="inline-block px-4 py-2 rounded-full text-sm font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+                className="inline-block px-4 py-2 rounded-full text-sm font-medium transition-all duration-200 hover:opacity-90 hover:shadow-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
                 style={{ background: "var(--ink)", color: "var(--paper-raised)" }}
               >
                 Go to Analyze a Problem →
@@ -130,19 +126,18 @@ export default function EvidenceExplorerPage() {
         <div className="space-y-6">
           <section
             aria-label="Latest session analysis context"
-            className="p-5 rounded-lg border space-y-4"
+            className="p-6 rounded-xl border border-black/10 space-y-4"
             style={{
-              borderColor: "var(--line)",
               background: "var(--paper-raised)",
             }}
           >
-            <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
+            <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-5">
               <div className="space-y-2 flex-1 min-w-0">
                 <div
-                  className="text-xs font-mono flex flex-wrap items-center gap-2"
+                  className="text-[13px] font-mono flex flex-wrap items-center gap-2"
                   style={{ color: "var(--ink-soft)" }}
                 >
-                  <span className="uppercase tracking-wide font-medium">
+                  <span className="uppercase tracking-wide font-semibold">
                     Latest Session Analysis
                   </span>
                   {formattedTime && (
@@ -153,7 +148,7 @@ export default function EvidenceExplorerPage() {
                   )}
                 </div>
                 {analyzedStatement && (
-                  <p className="font-display text-lg leading-snug">
+                  <p className="font-display text-lg sm:text-xl font-semibold leading-snug max-w-[70ch]">
                     “{analyzedStatement}”
                   </p>
                 )}
@@ -161,7 +156,7 @@ export default function EvidenceExplorerPage() {
 
               <div className="w-full lg:w-64 shrink-0">
                 <span
-                  className="font-mono text-xs uppercase tracking-wide block mb-1"
+                  className="font-mono text-[13px] uppercase tracking-wide font-semibold block mb-1.5"
                   style={{ color: "var(--ink-soft)" }}
                 >
                   UX Itch Score
@@ -171,7 +166,7 @@ export default function EvidenceExplorerPage() {
                   label="Session UX Itch Score"
                 />
                 <p
-                  className="text-xs mt-1"
+                  className="text-[13px] mt-1.5 leading-snug"
                   style={{ color: "var(--ink-soft)" }}
                 >
                   {result.itch_score_note}
@@ -184,8 +179,7 @@ export default function EvidenceExplorerPage() {
             <div
               role="tablist"
               aria-label="Evidence Explorer views"
-              className="pt-3 border-t flex items-center gap-2 overflow-x-auto pb-0.5 sm:flex-wrap sm:pb-0"
-              style={{ borderColor: "var(--line)" }}
+              className="pt-4 border-t border-black/10 flex items-center gap-2.5 overflow-x-auto pb-0.5 sm:flex-wrap sm:pb-0"
             >
               {[
                 {
@@ -221,7 +215,11 @@ export default function EvidenceExplorerPage() {
                     aria-selected={isSelected}
                     aria-controls={`explorer-panel-${tab.id}`}
                     onClick={() => setActiveTab(tab.id)}
-                    className="px-3.5 py-1.5 rounded-full text-xs font-medium border inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+                    className={`px-4 py-1.5 rounded-full text-[13px] font-medium border inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-all duration-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] ${
+                      isSelected
+                        ? "shadow-xs"
+                        : "hover:border-black/25 hover:bg-black/[0.03]"
+                    }`}
                     style={
                       isSelected
                         ? {
@@ -232,12 +230,12 @@ export default function EvidenceExplorerPage() {
                         : {
                             background: "var(--paper)",
                             color: "var(--ink)",
-                            borderColor: "var(--line)",
+                            borderColor: "rgba(0, 0, 0, 0.1)",
                           }
                     }
                   >
                     <span>{tab.label}</span>
-                    <span className="font-mono tabular-nums opacity-80">
+                    <span className="font-mono tabular-nums opacity-85">
                       ({tab.count})
                     </span>
                   </button>
@@ -281,23 +279,22 @@ export default function EvidenceExplorerPage() {
               className="space-y-4"
             >
               <div>
-                <h2 className="font-display text-2xl">
+                <h2 className="font-display text-2xl font-semibold">
                   C. Rejected Samples ({result.rejected_samples.length} shown ·{" "}
                   {result.diagnostics.validation.rejected_count} total rejected)
                 </h2>
-                <p className="text-sm mt-1" style={{ color: "var(--ink-soft)" }}>
+                <p className="text-[15px] leading-relaxed max-w-[70ch] mt-1.5" style={{ color: "var(--ink-soft)" }}>
                   Candidates excluded during domain, identity, or problem-relevance validation, shown verbatim from the pipeline&apos;s sample list.
                 </p>
               </div>
 
               {result.diagnostics.validation.rejection_reasons.length > 0 && (
-                <div className="flex flex-wrap gap-2 text-xs font-mono tabular-nums">
+                <div className="flex flex-wrap gap-2 text-[13px] font-mono tabular-nums">
                   {result.diagnostics.validation.rejection_reasons.map((r, i) => (
                     <span
                       key={i}
-                      className="px-2.5 py-1 rounded-full"
+                      className="px-3 py-1 rounded-full border border-black/10"
                       style={{
-                        border: "1px solid var(--line)",
                         background: "var(--paper-raised)",
                         color: "var(--ink-soft)",
                       }}
@@ -310,9 +307,8 @@ export default function EvidenceExplorerPage() {
 
               {result.rejected_samples.length === 0 ? (
                 <div
-                  className="p-5 rounded-lg border text-sm"
+                  className="p-6 rounded-xl border border-black/10 text-[15px] leading-relaxed"
                   style={{
-                    borderColor: "var(--line)",
                     background: "var(--paper-raised)",
                     color: "var(--ink-soft)",
                   }}
@@ -320,44 +316,58 @@ export default function EvidenceExplorerPage() {
                   No rejected candidate samples were recorded for this analysis.
                 </div>
               ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                   {result.rejected_samples.map((sample, idx) => {
                     const href = safeHttpUrl(sample.url);
+                    const displayHost = formatDisplayHost(href);
                     const srcMeta = getSourceById(sample.source_id);
                     return (
                       <article
                         key={`${sample.source_id}-${idx}`}
-                        className="p-4 rounded-lg border text-sm space-y-1.5"
+                        className="p-6 rounded-xl border border-black/10 text-[15px] space-y-2 transition-all duration-200 hover:border-black/20 hover:shadow-sm"
                         style={{
-                          borderColor: "var(--line)",
                           background: "var(--paper-raised)",
                         }}
                       >
                         <div
-                          className="text-xs font-mono uppercase tracking-wide"
+                          className="text-[13px] font-mono uppercase tracking-wide font-semibold"
                           style={{ color: "var(--ink-soft)" }}
                         >
                           {srcMeta?.name ?? sample.source_id}
                         </div>
                         {href ? (
-                          <a
-                            href={href}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-start gap-2 underline underline-offset-2 decoration-1 font-medium break-words rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
-                          >
-                            <span className="mt-0.5 shrink-0">
-                              <DomainFavicon url={href} />
-                            </span>
-                            <span>{sample.title}</span>
-                          </a>
+                          <div className="space-y-1.5">
+                            <a
+                              href={href}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title={href}
+                              className="block text-[16px] font-semibold leading-snug hover:underline underline-offset-2 decoration-1 break-words rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+                            >
+                              {sample.title}
+                            </a>
+                            {displayHost && (
+                              <a
+                                href={href}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title={href}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[13px] font-mono border border-black/10 transition-all duration-200 hover:border-black/25 hover:shadow-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+                                style={{ background: "var(--paper)", color: "var(--ink)" }}
+                              >
+                                <DomainFavicon url={href} />
+                                <span>{displayHost}</span>
+                                <span aria-hidden="true">↗</span>
+                              </a>
+                            )}
+                          </div>
                         ) : (
-                          <div className="font-medium break-words">
+                          <div className="text-[16px] font-semibold leading-snug break-words">
                             {sample.title}
                           </div>
                         )}
-                        <p className="text-xs" style={{ color: "var(--itch-high)" }}>
-                          <span className="font-medium">Rejection reason: </span>
+                        <p className="text-[13px] leading-relaxed" style={{ color: "var(--itch-high)" }}>
+                          <span className="font-semibold">Rejection reason: </span>
                           {sample.reason}
                         </p>
                       </article>
@@ -376,19 +386,18 @@ export default function EvidenceExplorerPage() {
               className="space-y-4"
             >
               <div>
-                <h2 className="font-display text-2xl">
+                <h2 className="font-display text-2xl font-semibold">
                   D. Source Retrieval Audit ({result.sources_searched.length} sources)
                 </h2>
-                <p className="text-sm mt-1" style={{ color: "var(--ink-soft)" }}>
+                <p className="text-[15px] leading-relaxed max-w-[70ch] mt-1.5" style={{ color: "var(--ink-soft)" }}>
                   Per-source query execution, raw counts, validation outcomes, technical limitations, and sanitized fetch errors.
                 </p>
               </div>
 
               {result.sources_searched.length === 0 ? (
                 <div
-                  className="p-5 rounded-lg border text-sm"
+                  className="p-6 rounded-xl border border-black/10 text-[15px] leading-relaxed"
                   style={{
-                    borderColor: "var(--line)",
                     background: "var(--paper-raised)",
                     color: "var(--ink-soft)",
                   }}
@@ -396,24 +405,22 @@ export default function EvidenceExplorerPage() {
                   No external sources were queried for this analysis.
                 </div>
               ) : (
-                <div className="space-y-3">
+                <div className="space-y-4">
                   {result.sources_searched.map((entry) => (
                     <article
                       key={entry.source_id}
-                      className="p-4 rounded-lg border text-sm space-y-2"
+                      className="p-6 rounded-xl border border-black/10 text-[15px] space-y-2.5 transition-all duration-200 hover:border-black/20 hover:shadow-sm"
                       style={{
-                        borderColor: "var(--line)",
                         background: "var(--paper-raised)",
                       }}
                     >
                       <div className="flex flex-wrap items-baseline justify-between gap-2">
-                        <h3 className="font-medium">
+                        <h3 className="text-[17px] font-semibold">
                           {entry.source_name}
                         </h3>
                         <span
-                          className="text-xs font-mono uppercase tracking-wide px-2 py-0.5 rounded-full"
+                          className="text-[13px] font-mono uppercase tracking-wide px-2.5 py-0.5 rounded-full border border-black/10"
                           style={{
-                            border: "1px solid var(--line)",
                             color: "var(--ink-soft)",
                           }}
                         >
@@ -422,7 +429,7 @@ export default function EvidenceExplorerPage() {
                       </div>
 
                       <div
-                        className="text-xs font-mono tabular-nums flex flex-wrap gap-3"
+                        className="text-[13px] font-mono tabular-nums flex flex-wrap gap-3.5"
                         style={{ color: "var(--ink)" }}
                       >
                         <span>Raw: {entry.raw_count}</span>
@@ -434,8 +441,8 @@ export default function EvidenceExplorerPage() {
                           )}
                       </div>
 
-                      <div className="text-xs break-words" style={{ color: "var(--ink-soft)" }}>
-                        <span className="font-medium" style={{ color: "var(--ink)" }}>
+                      <div className="text-[13px] break-words leading-relaxed" style={{ color: "var(--ink-soft)" }}>
+                        <span className="font-semibold" style={{ color: "var(--ink)" }}>
                           Queries executed:{" "}
                         </span>
                         {entry.queries_executed.length > 0
@@ -443,16 +450,16 @@ export default function EvidenceExplorerPage() {
                           : "none"}
                       </div>
 
-                      <div className="text-xs break-words" style={{ color: "var(--ink-soft)" }}>
-                        <span className="font-medium" style={{ color: "var(--ink)" }}>
+                      <div className="text-[13px] break-words leading-relaxed" style={{ color: "var(--ink-soft)" }}>
+                        <span className="font-semibold" style={{ color: "var(--ink)" }}>
                           Technical limitations:{" "}
                         </span>
                         {entry.limitations}
                       </div>
 
                       {entry.error && (
-                        <div className="text-xs break-words" style={{ color: "var(--itch-high)" }}>
-                          <span className="font-medium">Error: </span>
+                        <div className="text-[13px] break-words leading-relaxed" style={{ color: "var(--itch-high)" }}>
+                          <span className="font-semibold">Error: </span>
                           {entry.error}
                         </div>
                       )}
@@ -472,29 +479,28 @@ export default function EvidenceExplorerPage() {
             >
               <div className="space-y-4">
                 <div>
-                  <h2 className="font-display text-2xl">
+                  <h2 className="font-display text-2xl font-semibold">
                     E. Geographic Exclusions &amp; Coverage Gaps
                   </h2>
-                  <p className="text-sm mt-1" style={{ color: "var(--ink-soft)" }}>
+                  <p className="text-[15px] leading-relaxed max-w-[70ch] mt-1.5" style={{ color: "var(--ink-soft)" }}>
                     Source eligibility, primary/secondary domain routing, cross-domain fallbacks, and sources excluded for geographic mismatch.
                   </p>
                 </div>
 
-                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 text-[13px]">
                   <div
-                    className="p-4 rounded-lg border space-y-2.5"
+                    className="p-6 rounded-xl border border-black/10 space-y-2.5 leading-relaxed transition-all duration-200 hover:border-black/20 hover:shadow-sm"
                     style={{
-                      borderColor: "var(--line)",
                       background: "var(--paper-raised)",
                     }}
                   >
-                    <h3 className="font-mono font-medium uppercase tracking-wide">
+                    <h3 className="font-mono text-[13px] font-semibold uppercase tracking-wide">
                       Coverage &amp; Selected Sources
                     </h3>
 
                     {diagCoverage && (
                       <div style={{ color: "var(--ink-soft)" }}>
-                        <span className="font-medium" style={{ color: "var(--ink)" }}>
+                        <span className="font-semibold" style={{ color: "var(--ink)" }}>
                           Primary domain tiers:{" "}
                         </span>
                         Authoritative ({COVERAGE_TIER_LABEL[diagCoverage.primary_domain_coverage.authoritative]}) · UX (
@@ -503,7 +509,7 @@ export default function EvidenceExplorerPage() {
                     )}
 
                     <div style={{ color: "var(--ink-soft)" }}>
-                      <span className="font-medium" style={{ color: "var(--ink)" }}>
+                      <span className="font-semibold" style={{ color: "var(--ink)" }}>
                         Available authoritative:{" "}
                       </span>
                       {availableAuth.length > 0
@@ -512,7 +518,7 @@ export default function EvidenceExplorerPage() {
                     </div>
 
                     <div style={{ color: "var(--ink-soft)" }}>
-                      <span className="font-medium" style={{ color: "var(--ink)" }}>
+                      <span className="font-semibold" style={{ color: "var(--ink)" }}>
                         Available user-experience:{" "}
                       </span>
                       {availableUx.length > 0
@@ -521,7 +527,7 @@ export default function EvidenceExplorerPage() {
                     </div>
 
                     <div style={{ color: "var(--ink-soft)" }}>
-                      <span className="font-medium" style={{ color: "var(--ink)" }}>
+                      <span className="font-semibold" style={{ color: "var(--ink)" }}>
                         Selected sources:{" "}
                       </span>
                       {selectedSources.length > 0
@@ -533,7 +539,7 @@ export default function EvidenceExplorerPage() {
 
                     {secondaryCoverage && (
                       <div style={{ color: "var(--ink-soft)" }}>
-                        <span className="font-medium" style={{ color: "var(--ink)" }}>
+                        <span className="font-semibold" style={{ color: "var(--ink)" }}>
                           Secondary domains covered:{" "}
                         </span>
                         {secondaryCoverage.covered_domains.length > 0
@@ -543,7 +549,7 @@ export default function EvidenceExplorerPage() {
                     )}
 
                     <div style={{ color: "var(--ink-soft)" }}>
-                      <span className="font-medium" style={{ color: "var(--ink)" }}>
+                      <span className="font-semibold" style={{ color: "var(--ink)" }}>
                         Cross-domain fallback:{" "}
                       </span>
                       {fallbackUsed
@@ -553,14 +559,13 @@ export default function EvidenceExplorerPage() {
                   </div>
 
                   <div
-                    className="p-4 rounded-lg border space-y-3"
+                    className="p-6 rounded-xl border border-black/10 space-y-3.5 leading-relaxed transition-all duration-200 hover:border-black/20 hover:shadow-sm"
                     style={{
-                      borderColor: "var(--line)",
                       background: "var(--paper-raised)",
                     }}
                   >
                     <div>
-                      <h3 className="font-mono font-medium uppercase tracking-wide mb-1">
+                      <h3 className="font-mono text-[13px] font-semibold uppercase tracking-wide mb-1.5">
                         Geographic Exclusions ({excludedGeo.length})
                       </h3>
                       {excludedGeo.length === 0 ? (
@@ -568,12 +573,12 @@ export default function EvidenceExplorerPage() {
                           No eligible sources were excluded due to geographic constraints.
                         </p>
                       ) : (
-                        <ul className="space-y-1" style={{ color: "var(--ink-soft)" }}>
+                        <ul className="space-y-1.5" style={{ color: "var(--ink-soft)" }}>
                           {excludedGeo.map((ex, i) => {
                             const srcMeta = getSourceById(ex.source_id);
                             return (
                               <li key={`${ex.source_id}-${i}`}>
-                                <span className="font-medium" style={{ color: "var(--ink)" }}>
+                                <span className="font-semibold" style={{ color: "var(--ink)" }}>
                                   {srcMeta?.name ?? ex.source_id}:{" "}
                                 </span>
                                 {ex.reason}
@@ -585,7 +590,7 @@ export default function EvidenceExplorerPage() {
                     </div>
 
                     <div>
-                      <h3 className="font-mono font-medium uppercase tracking-wide mb-1">
+                      <h3 className="font-mono text-[13px] font-semibold uppercase tracking-wide mb-1.5">
                         Coverage Gaps ({coverageGaps.length})
                       </h3>
                       {coverageGaps.length === 0 ? (
@@ -594,7 +599,7 @@ export default function EvidenceExplorerPage() {
                         </p>
                       ) : (
                         <ul
-                          className="list-disc pl-5 space-y-1"
+                          className="list-disc pl-5 space-y-1.5"
                           style={{ color: "var(--ink-soft)" }}
                         >
                           {coverageGaps.map((gap, i) => (

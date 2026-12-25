@@ -3,8 +3,8 @@
 :root {
   --paper: #F2F0E9;
   --paper-raised: #FBFAF6;
-  --ink: #1D2321;
-  --ink-soft: #4A524E;
+  --ink: #171C1A;
+  --ink-soft: #3B423F;
   --line: #D9D5C8;
 
   --itch-low: #2F5D3A;
@@ -20,6 +20,8 @@ html, body {
   background: var(--paper);
   color: var(--ink);
   font-family: var(--font-geist-sans), -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  font-size: 16px;
+  line-height: 1.6;
   margin: 0;
   padding: 0;
 }

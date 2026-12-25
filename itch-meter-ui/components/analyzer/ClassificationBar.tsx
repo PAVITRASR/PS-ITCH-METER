@@ -13,14 +13,13 @@ export default function ClassificationBar({
   return (
     <div
       aria-label="Classification and analysis status"
-      className="flex flex-wrap items-center gap-2 text-xs"
+      className="flex flex-wrap items-center gap-2 text-[13px]"
     >
       <span
-        className="uppercase tracking-wide px-2.5 py-1 rounded-full font-medium"
+        className="uppercase tracking-wide px-3 py-1 rounded-full font-medium border border-black/10"
         style={{
           background: "var(--paper-raised)",
           color: "var(--ink)",
-          border: "1px solid var(--line)",
         }}
       >
         {result.classification.domain_label || result.classification.domain}
@@ -31,11 +30,10 @@ export default function ClassificationBar({
 
       {result.classification.secondary_domains.length > 0 && (
         <span
-          className="px-2.5 py-1 rounded-full"
+          className="px-3 py-1 rounded-full border border-black/10"
           style={{
             background: "var(--paper-raised)",
             color: "var(--ink-soft)",
-            border: "1px solid var(--line)",
           }}
         >
           Secondary: {result.classification.secondary_domains.join(", ")}
@@ -43,11 +41,10 @@ export default function ClassificationBar({
       )}
 
       <span
-        className="px-2.5 py-1 rounded-full"
+        className="px-3 py-1 rounded-full border border-black/10"
         style={{
           background: "var(--paper-raised)",
           color: "var(--ink-soft)",
-          border: "1px solid var(--line)",
         }}
       >
         Geo: {result.classification.geographic_context} · Confidence:{" "}
@@ -55,7 +52,7 @@ export default function ClassificationBar({
       </span>
 
       <span
-        className="px-2.5 py-1 rounded-full font-medium"
+        className="px-3 py-1 rounded-full font-medium"
         style={{
           background: "var(--ink)",
           color: "var(--paper-raised)",

@@ -105,19 +105,19 @@ export default function ExplorePage() {
     filters.minScore > 0;
 
   return (
-    <main className="max-w-6xl mx-auto px-4 sm:px-6 py-10 space-y-8">
-      <div className="border-b pb-6" style={{ borderColor: "var(--line)" }}>
+    <main className="max-w-7xl mx-auto px-6 lg:px-8 py-10 space-y-8">
+      <div className="border-b border-black/10 pb-6">
         <p
-          className="text-xs uppercase tracking-wider mb-2"
+          className="text-[13px] uppercase tracking-wider font-medium mb-2"
           style={{ color: "var(--ink-soft)" }}
         >
           Stored Discovery Catalog
         </p>
-        <h1 className="font-display text-3xl sm:text-4xl leading-tight">
+        <h1 className="font-display text-3xl sm:text-4xl leading-tight font-semibold">
           Explore Problems
         </h1>
         <p
-          className="text-sm sm:text-base max-w-2xl mt-2"
+          className="text-[15px] sm:text-base leading-relaxed max-w-[70ch] mt-2.5"
           style={{ color: "var(--ink-soft)" }}
         >
           Search, filter, and sort stored problem statements and inspect their cited source discussions.
@@ -138,9 +138,8 @@ export default function ExplorePage() {
         <>
           <section
             aria-label="Search and filter problem statements"
-            className="p-4 sm:p-5 rounded-lg border space-y-4"
+            className="p-6 rounded-xl border border-black/10 space-y-5"
             style={{
-              borderColor: "var(--line)",
               background: "var(--paper-raised)",
             }}
           >
@@ -148,7 +147,7 @@ export default function ExplorePage() {
               <div className="lg:col-span-5">
                 <label
                   htmlFor="explore-search"
-                  className="block text-xs uppercase tracking-wide mb-1.5"
+                  className="block text-[13px] font-medium uppercase tracking-wide mb-1.5"
                   style={{ color: "var(--ink-soft)" }}
                 >
                   Search title, summary, gap, or affected users
@@ -161,15 +160,14 @@ export default function ExplorePage() {
                     setFilters((f) => ({ ...f, search: e.target.value }))
                   }
                   placeholder="e.g. Stripe, fees, privacy, billing..."
-                  className="w-full px-3.5 py-2 rounded-lg border text-sm bg-transparent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
-                  style={{ borderColor: "var(--line)" }}
+                  className="w-full px-3.5 py-2.5 rounded-lg border border-black/15 text-[15px] bg-transparent transition-colors hover:border-black/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
                 />
               </div>
 
               <div className="lg:col-span-2">
                 <label
                   htmlFor="explore-domain"
-                  className="block text-xs uppercase tracking-wide mb-1.5"
+                  className="block text-[13px] font-medium uppercase tracking-wide mb-1.5"
                   style={{ color: "var(--ink-soft)" }}
                 >
                   Domain
@@ -180,9 +178,8 @@ export default function ExplorePage() {
                   onChange={(e) =>
                     setFilters((f) => ({ ...f, domain: e.target.value }))
                   }
-                  className="w-full px-3 py-2 rounded-lg border text-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+                  className="w-full px-3.5 py-2.5 rounded-lg border border-black/15 text-[15px] transition-colors hover:border-black/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
                   style={{
-                    borderColor: "var(--line)",
                     background: "var(--paper-raised)",
                     color: "var(--ink)",
                   }}
@@ -199,7 +196,7 @@ export default function ExplorePage() {
               <div className="lg:col-span-2">
                 <label
                   htmlFor="explore-confidence"
-                  className="block text-xs uppercase tracking-wide mb-1.5"
+                  className="block text-[13px] font-medium uppercase tracking-wide mb-1.5"
                   style={{ color: "var(--ink-soft)" }}
                 >
                   Confidence
@@ -210,9 +207,8 @@ export default function ExplorePage() {
                   onChange={(e) =>
                     setFilters((f) => ({ ...f, confidence: e.target.value }))
                   }
-                  className="w-full px-3 py-2 rounded-lg border text-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+                  className="w-full px-3.5 py-2.5 rounded-lg border border-black/15 text-[15px] transition-colors hover:border-black/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
                   style={{
-                    borderColor: "var(--line)",
                     background: "var(--paper-raised)",
                     color: "var(--ink)",
                   }}
@@ -229,7 +225,7 @@ export default function ExplorePage() {
               <div className="lg:col-span-3">
                 <label
                   htmlFor="explore-scope"
-                  className="block text-xs uppercase tracking-wide mb-1.5"
+                  className="block text-[13px] font-medium uppercase tracking-wide mb-1.5"
                   style={{ color: "var(--ink-soft)" }}
                 >
                   Scope estimate
@@ -240,9 +236,8 @@ export default function ExplorePage() {
                   onChange={(e) =>
                     setFilters((f) => ({ ...f, scope: e.target.value }))
                   }
-                  className="w-full px-3 py-2 rounded-lg border text-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+                  className="w-full px-3.5 py-2.5 rounded-lg border border-black/15 text-[15px] transition-colors hover:border-black/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
                   style={{
-                    borderColor: "var(--line)",
                     background: "var(--paper-raised)",
                     color: "var(--ink)",
                   }}
@@ -257,15 +252,12 @@ export default function ExplorePage() {
               </div>
             </div>
 
-            <div
-              className="pt-4 border-t flex flex-wrap items-center justify-between gap-4"
-              style={{ borderColor: "var(--line)" }}
-            >
-              <div className="flex flex-wrap items-center gap-4">
-                <div className="flex items-center gap-2">
+            <div className="pt-4 border-t border-black/10 flex flex-wrap items-center justify-between gap-4">
+              <div className="flex flex-wrap items-center gap-5">
+                <div className="flex items-center gap-2.5">
                   <label
                     htmlFor="explore-score-status"
-                    className="text-xs uppercase tracking-wide"
+                    className="text-[13px] font-medium uppercase tracking-wide"
                     style={{ color: "var(--ink-soft)" }}
                   >
                     Score status
@@ -279,9 +271,8 @@ export default function ExplorePage() {
                         scoreStatus: e.target.value as ScoreStatusFilter,
                       }))
                     }
-                    className="text-sm px-3 py-1.5 rounded-full border focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+                    className="text-[14px] px-3.5 py-1.5 rounded-full border border-black/15 transition-colors hover:border-black/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
                     style={{
-                      borderColor: "var(--line)",
                       background: "var(--paper-raised)",
                       color: "var(--ink)",
                     }}
@@ -296,7 +287,7 @@ export default function ExplorePage() {
 
                 <label
                   htmlFor="explore-min-score"
-                  className="flex flex-wrap items-center gap-2 text-sm"
+                  className="flex flex-wrap items-center gap-2.5 text-[14px]"
                   style={{ color: "var(--ink-soft)" }}
                 >
                   <span>Min itch score</span>
@@ -315,7 +306,7 @@ export default function ExplorePage() {
                     }
                     className="w-28 sm:w-32 accent-current focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] disabled:opacity-40 disabled:cursor-not-allowed"
                   />
-                  <span className="tabular-nums font-mono text-xs min-w-[2.25rem]">
+                  <span className="tabular-nums font-mono text-[13px] min-w-[2.5rem] font-medium">
                     {filters.scoreStatus === "unscored"
                       ? "N/A"
                       : filters.minScore}
@@ -323,11 +314,11 @@ export default function ExplorePage() {
                 </label>
               </div>
 
-              <div className="flex items-center gap-3">
-                <div className="flex items-center gap-2">
+              <div className="flex items-center gap-3.5">
+                <div className="flex items-center gap-2.5">
                   <label
                     htmlFor="explore-sort"
-                    className="text-xs uppercase tracking-wide"
+                    className="text-[13px] font-medium uppercase tracking-wide"
                     style={{ color: "var(--ink-soft)" }}
                   >
                     Sort
@@ -341,9 +332,8 @@ export default function ExplorePage() {
                         sortBy: e.target.value as ExploreSortOption,
                       }))
                     }
-                    className="text-sm px-3 py-1.5 rounded-full border focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+                    className="text-[14px] px-3.5 py-1.5 rounded-full border border-black/15 transition-colors hover:border-black/25 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
                     style={{
-                      borderColor: "var(--line)",
                       background: "var(--paper-raised)",
                       color: "var(--ink)",
                     }}
@@ -364,7 +354,7 @@ export default function ExplorePage() {
                         sortBy: f.sortBy,
                       }))
                     }
-                    className="text-xs underline underline-offset-4 decoration-1 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] rounded-sm"
+                    className="text-[13px] font-medium underline underline-offset-4 decoration-1 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] rounded-sm"
                     style={{ color: "var(--ink)" }}
                   >
                     Reset filters
@@ -375,7 +365,7 @@ export default function ExplorePage() {
           </section>
 
           <div
-            className="text-xs flex flex-wrap items-center justify-between gap-2"
+            className="text-[13px] flex flex-wrap items-center justify-between gap-2"
             style={{ color: "var(--ink-soft)" }}
           >
             <span>
@@ -390,9 +380,8 @@ export default function ExplorePage() {
 
           {items.length === 0 ? (
             <div
-              className="p-8 rounded-lg border text-sm"
+              className="p-8 rounded-xl border border-black/10 text-[15px] leading-relaxed"
               style={{
-                borderColor: "var(--line)",
                 background: "var(--paper-raised)",
                 color: "var(--ink-soft)",
               }}
@@ -401,9 +390,8 @@ export default function ExplorePage() {
             </div>
           ) : filtered.length === 0 ? (
             <div
-              className="p-8 rounded-lg border text-sm flex flex-wrap items-center justify-between gap-4"
+              className="p-8 rounded-xl border border-black/10 text-[15px] flex flex-wrap items-center justify-between gap-4"
               style={{
-                borderColor: "var(--line)",
                 background: "var(--paper-raised)",
               }}
             >
@@ -413,14 +401,14 @@ export default function ExplorePage() {
               <button
                 type="button"
                 onClick={() => setFilters(DEFAULT_FILTERS)}
-                className="px-4 py-1.5 rounded-full text-xs font-medium border focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
-                style={{ borderColor: "var(--ink)", color: "var(--ink)" }}
+                className="px-4 py-2 rounded-full text-[13px] font-medium border border-black/20 transition-all duration-200 hover:border-black/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+                style={{ color: "var(--ink)" }}
               >
                 Clear filters
               </button>
             </div>
           ) : (
-            <section aria-label="Filtered problem statements">
+            <section aria-label="Filtered problem statements" className="space-y-4">
               <h2 className="sr-only">Stored Problem Statements</h2>
               {filtered.map((item) => (
                 <ProblemCard key={item.id} item={item} postsById={postsById} />

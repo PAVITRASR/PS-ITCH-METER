@@ -1,9 +1,10 @@
 "use client";
 
 import { useState } from "react";
+import DomainFavicon from "./DomainFavicon";
 import ItchMeter from "./ItchMeter";
 import type { ProblemStatement, RawPost } from "@/lib/supabaseClient";
-import { safeHttpUrl } from "@/lib/urlUtils";
+import { formatDisplayHost, safeHttpUrl } from "@/lib/urlUtils";
 
 const scopeLabels: Record<string, string> = {
   weekend: "Weekend build",
@@ -29,39 +30,39 @@ export default function ProblemCard({
 
   return (
     <article
-      className="border-b py-6 first:pt-0"
-      style={{ borderColor: "var(--line)" }}
+      className="p-6 rounded-xl border border-black/10 transition-all duration-200 hover:border-black/20 hover:shadow-sm"
+      style={{ background: "var(--paper-raised)" }}
     >
-      <div className="flex flex-col md:flex-row md:items-start gap-4 md:gap-8">
+      <div className="flex flex-col md:flex-row md:items-start gap-5 md:gap-8">
         <div className="flex-1 min-w-0">
-          <div className="flex flex-wrap items-center gap-2 mb-2">
+          <div className="flex flex-wrap items-center gap-2 mb-2.5">
             <span
-              className="text-xs uppercase tracking-wide px-2 py-0.5 rounded-full"
-              style={{ background: "var(--paper-raised)", color: "var(--ink-soft)", border: "1px solid var(--line)" }}
+              className="text-[13px] font-medium uppercase tracking-wide px-2.5 py-0.5 rounded-full border border-black/10"
+              style={{ background: "var(--paper)", color: "var(--ink)" }}
             >
               {item.domain}
             </span>
-            <span className="text-xs" style={{ color: "var(--ink-soft)" }}>
+            <span className="text-[13px]" style={{ color: "var(--ink-soft)" }}>
               {scopeLabels[item.scope_estimate ?? "unknown"] ?? scopeLabels.unknown}
             </span>
-            <span className="text-xs" style={{ color: "var(--ink-soft)" }}>
+            <span className="text-[13px]" style={{ color: "var(--ink-soft)" }}>
               · {(item.confidence || "low")} confidence
             </span>
-            <span className="text-xs" style={{ color: "var(--ink-soft)" }}>
+            <span className="text-[13px]" style={{ color: "var(--ink-soft)" }}>
               · {sources.length} source{sources.length === 1 ? "" : "s"}
             </span>
             {item.created_at && (
-              <span className="text-xs font-mono" style={{ color: "var(--ink-soft)" }}>
+              <span className="text-[13px] font-mono tabular-nums" style={{ color: "var(--ink-soft)" }}>
                 · {item.created_at.slice(0, 10)}
               </span>
             )}
           </div>
 
-          <h3 className="font-display text-xl md:text-2xl leading-snug mb-2">
+          <h3 className="font-display text-lg sm:text-xl font-semibold leading-snug mb-2">
             {item.title}
           </h3>
 
-          <p className="text-sm leading-relaxed" style={{ color: "var(--ink-soft)" }}>
+          <p className="text-[15px] leading-relaxed max-w-[70ch]" style={{ color: "var(--ink-soft)" }}>
             {item.summary}
           </p>
 
@@ -70,7 +71,7 @@ export default function ProblemCard({
             onClick={() => setOpen(!open)}
             aria-expanded={open}
             aria-controls={evidenceId}
-            className="mt-3 text-sm underline underline-offset-4 decoration-1 rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+            className="mt-3.5 inline-flex items-center px-3.5 py-1.5 rounded-full text-[13px] font-medium border border-black/15 transition-all duration-200 hover:border-black/30 hover:bg-black/[0.03] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
             style={{ color: "var(--ink)" }}
           >
             {open ? "Hide evidence" : `Show evidence (${sources.length} source${sources.length === 1 ? "" : "s"})`}
@@ -79,42 +80,44 @@ export default function ProblemCard({
           {open && (
             <div
               id={evidenceId}
-              className="mt-4 pl-4 border-l-2 space-y-4 text-sm"
+              className="mt-4 pl-4 border-l-2 space-y-4 text-[15px] leading-relaxed max-w-[70ch]"
               style={{ borderColor: "var(--line)" }}
             >
               <div>
-                <span className="font-medium">Gap: </span>
+                <span className="font-semibold">Gap: </span>
                 <span style={{ color: "var(--ink-soft)" }}>{item.gap || "unknown"}</span>
               </div>
               <div>
-                <span className="font-medium">Existing solutions: </span>
+                <span className="font-semibold">Existing solutions: </span>
                 <span style={{ color: "var(--ink-soft)" }}>{item.existing_solutions || "unknown"}</span>
               </div>
               <div>
-                <span className="font-medium">Affected users: </span>
+                <span className="font-semibold">Affected users: </span>
                 <span style={{ color: "var(--ink-soft)" }}>{item.affected_users || "unknown"}</span>
               </div>
               <div>
-                <span className="font-medium">Confidence: </span>
+                <span className="font-semibold">Confidence: </span>
                 <span style={{ color: "var(--ink-soft)" }}>{item.confidence || "low"}</span>
               </div>
 
               <div>
-                <span className="font-medium block mb-2">Sources:</span>
+                <span className="font-semibold block mb-2.5">Sources:</span>
                 {sources.length === 0 && (
                   <span style={{ color: "var(--ink-soft)" }}>No source links available.</span>
                 )}
-                <ul className="space-y-2">
+                <ul className="space-y-3">
                   {sources.map((post) => {
                     const safeUrl = safeHttpUrl(post.url);
+                    const displayHost = formatDisplayHost(safeUrl);
                     return (
-                      <li key={post.id}>
+                      <li key={post.id} className="space-y-1">
                         {safeUrl ? (
                           <a
                             href={safeUrl}
                             target="_blank"
                             rel="noopener noreferrer"
-                            className="underline underline-offset-2 decoration-1 break-words rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+                            title={safeUrl}
+                            className="font-medium underline underline-offset-2 decoration-1 break-words rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
                             style={{ color: "var(--ink)" }}
                           >
                             {post.title}
@@ -124,9 +127,25 @@ export default function ProblemCard({
                             {post.title}
                           </span>
                         )}
-                        <span className="block text-xs mt-0.5" style={{ color: "var(--ink-soft)" }}>
-                          {post.source} · {post.points} points · {post.num_comments} comments
-                        </span>
+                        <div className="flex flex-wrap items-center gap-2 text-[13px]" style={{ color: "var(--ink-soft)" }}>
+                          <span>
+                            {post.source} · {post.points} points · {post.num_comments} comments
+                          </span>
+                          {safeUrl && displayHost && (
+                            <a
+                              href={safeUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title={safeUrl}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full font-mono text-[13px] border border-black/10 transition-all duration-200 hover:border-black/25 hover:shadow-xs focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+                              style={{ background: "var(--paper)", color: "var(--ink)" }}
+                            >
+                              <DomainFavicon url={safeUrl} />
+                              <span>{displayHost}</span>
+                              <span aria-hidden="true">↗</span>
+                            </a>
+                          )}
+                        </div>
                       </li>
                     );
                   })}
@@ -136,14 +155,14 @@ export default function ProblemCard({
           )}
         </div>
 
-        <div className="w-full md:w-44 shrink-0">
+        <div className="w-full md:w-48 shrink-0">
           <ItchMeter
             score={item.itch_score}
             label={`Itch score for ${item.title}`}
           />
           {!hasNumericScore && (
             <p
-              className="mt-1.5 text-xs leading-snug"
+              className="mt-2 text-[13px] leading-snug"
               style={{ color: "var(--ink-soft)" }}
             >
               Score unavailable — validated UX evidence is missing or has not been established.

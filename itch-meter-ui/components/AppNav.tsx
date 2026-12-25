@@ -15,23 +15,22 @@ export default function AppNav() {
 
   return (
     <header
-      className="border-b sticky top-0 z-20"
+      className="border-b border-black/10 sticky top-0 z-20"
       style={{
         background: "var(--paper)",
-        borderColor: "var(--line)",
       }}
     >
-      <div className="max-w-6xl mx-auto px-4 sm:px-6 py-2.5 sm:py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 sm:gap-3">
+      <div className="max-w-7xl mx-auto px-6 lg:px-8 py-3.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div className="flex items-baseline gap-3">
           <Link
             href="/"
-            className="font-display text-xl tracking-tight font-medium focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] rounded-sm"
+            className="font-display text-xl sm:text-2xl tracking-tight font-semibold focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] rounded-sm"
             style={{ color: "var(--ink)" }}
           >
             ITCH METER
           </Link>
           <span
-            className="text-xs hidden md:inline"
+            className="text-[13px] hidden md:inline"
             style={{ color: "var(--ink-soft)" }}
           >
             Evidence-backed problem discovery
@@ -40,7 +39,7 @@ export default function AppNav() {
 
         <nav
           aria-label="Primary"
-          className="flex items-center gap-1.5 overflow-x-auto pb-0.5 sm:pb-0 sm:flex-wrap"
+          className="flex items-center gap-2 overflow-x-auto pb-0.5 sm:pb-0 sm:flex-wrap"
         >
           {NAV_ITEMS.map((item) => {
             const isActive =
@@ -53,7 +52,11 @@ export default function AppNav() {
                 key={item.href}
                 href={item.href}
                 aria-current={isActive ? "page" : undefined}
-                className="px-3 sm:px-3.5 py-1 sm:py-1.5 rounded-full text-xs sm:text-sm font-medium border whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
+                className={`px-3.5 py-1.5 rounded-full text-sm font-medium border whitespace-nowrap shrink-0 transition-all duration-200 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] ${
+                  isActive
+                    ? "shadow-xs"
+                    : "hover:border-black/25 hover:bg-black/[0.03]"
+                }`}
                 style={
                   isActive
                     ? {
@@ -64,7 +67,7 @@ export default function AppNav() {
                     : {
                         background: "transparent",
                         color: "var(--ink)",
-                        borderColor: "var(--line)",
+                        borderColor: "rgba(0, 0, 0, 0.1)",
                       }
                 }
               >

@@ -60,9 +60,8 @@ export default function AnalyzeStatement() {
           {isDraftStale && (
             <div
               role="status"
-              className="px-4 py-2.5 rounded-lg border text-xs"
+              className="px-5 py-3 rounded-xl border border-black/10 text-[13px] leading-relaxed"
               style={{
-                borderColor: "var(--line)",
                 background: "var(--paper-raised)",
                 color: "var(--ink-soft)",
               }}

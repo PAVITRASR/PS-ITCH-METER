@@ -6,28 +6,27 @@ import type { SourceDefinition } from "@/lib/evidence/types";
 function SourceRegistryCard({ source }: { source: SourceDefinition }) {
   return (
     <article
-      className="p-4 rounded-lg border text-sm space-y-2"
+      className="p-6 rounded-xl border border-black/10 text-[15px] space-y-2.5 transition-all duration-200 hover:border-black/20 hover:shadow-sm"
       style={{
-        borderColor: "var(--line)",
         background: "var(--paper-raised)",
       }}
     >
       <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <h4 className="font-display text-lg leading-snug">{source.name}</h4>
-        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+        <h4 className="font-display text-[17px] font-semibold leading-snug">
+          {source.name}
+        </h4>
+        <div className="flex flex-wrap items-center gap-1.5 text-[13px]">
           <span
-            className="px-2 py-0.5 rounded-full uppercase tracking-wide"
+            className="px-2.5 py-0.5 rounded-full uppercase tracking-wide border border-black/10"
             style={{
-              border: "1px solid var(--line)",
               color: "var(--ink-soft)",
             }}
           >
             {source.source_type.replace(/_/g, " ")}
           </span>
           <span
-            className="px-2 py-0.5 rounded-full"
+            className="px-2.5 py-0.5 rounded-full border border-black/10"
             style={{
-              border: "1px solid var(--line)",
               color: "var(--ink-soft)",
             }}
           >
@@ -35,9 +34,8 @@ function SourceRegistryCard({ source }: { source: SourceDefinition }) {
           </span>
           {source.coverage_scope === "cross_domain_fallback" && (
             <span
-              className="px-2 py-0.5 rounded-full"
+              className="px-2.5 py-0.5 rounded-full border border-black/10"
               style={{
-                border: "1px solid var(--line)",
                 color: "var(--ink)",
               }}
             >
@@ -47,7 +45,7 @@ function SourceRegistryCard({ source }: { source: SourceDefinition }) {
         </div>
       </div>
 
-      <div className="text-xs space-y-1" style={{ color: "var(--ink-soft)" }}>
+      <div className="text-[13px] space-y-1.5 leading-relaxed" style={{ color: "var(--ink-soft)" }}>
         <div>
           <span className="font-medium" style={{ color: "var(--ink)" }}>
             Category:{" "}
@@ -93,35 +91,34 @@ export default function SourceRegistryView() {
     <section
       id="source-registry"
       aria-label="Registered evidence sources"
-      className="space-y-6 pt-4 border-t"
-      style={{ borderColor: "var(--line)" }}
+      className="space-y-6 pt-6 border-t border-black/10"
     >
       <div>
-        <h2 className="font-display text-2xl">
+        <h2 className="font-display text-2xl font-semibold">
           Source Registry ({authoritativeSources.length + uxSources.length} active sources)
         </h2>
-        <p className="text-sm mt-1" style={{ color: "var(--ink-soft)" }}>
+        <p className="text-[15px] leading-relaxed max-w-[70ch] mt-1.5" style={{ color: "var(--ink-soft)" }}>
           Configured source definitions used by the domain-aware selector. Authoritative publications and user-experience platforms remain strictly separated.
         </p>
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
-        <div className="space-y-3">
-          <h3 className="text-xs font-medium uppercase tracking-wide" style={{ color: "var(--ink-soft)" }}>
+        <div className="space-y-4">
+          <h3 className="text-[13px] font-semibold uppercase tracking-wide" style={{ color: "var(--ink-soft)" }}>
             Authoritative Sources ({authoritativeSources.length})
           </h3>
-          <div className="space-y-3">
+          <div className="space-y-4">
             {authoritativeSources.map((src) => (
               <SourceRegistryCard key={src.id} source={src} />
             ))}
           </div>
         </div>
 
-        <div className="space-y-3">
-          <h3 className="text-xs font-medium uppercase tracking-wide" style={{ color: "var(--ink-soft)" }}>
+        <div className="space-y-4">
+          <h3 className="text-[13px] font-semibold uppercase tracking-wide" style={{ color: "var(--ink-soft)" }}>
             User-Experience Sources ({uxSources.length})
           </h3>
-          <div className="space-y-3">
+          <div className="space-y-4">
             {uxSources.map((src) => (
               <SourceRegistryCard key={src.id} source={src} />
             ))}

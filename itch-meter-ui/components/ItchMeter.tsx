@@ -43,14 +43,14 @@ export default function ItchMeter({
             <div className="absolute inset-x-0 bottom-1 flex flex-col items-center">
               <span
                 aria-hidden="true"
-                className="font-display text-2xl tabular-nums leading-none"
+                className="font-display text-3xl font-semibold tabular-nums leading-none"
                 style={{ color: "var(--ink-soft)" }}
               >
                 N/A
               </span>
               <span
                 aria-hidden="true"
-                className="text-xs font-mono uppercase tracking-wider mt-1"
+                className="text-[13px] font-mono uppercase tracking-wider mt-1.5"
                 style={{ color: "var(--ink-soft)" }}
               >
                 Unscored
@@ -106,14 +106,14 @@ export default function ItchMeter({
           <div className="absolute inset-x-0 bottom-1 flex items-baseline justify-center gap-1">
             <span
               aria-hidden="true"
-              className="font-display text-3xl tabular-nums leading-none"
+              className="font-display text-3xl font-semibold tabular-nums leading-none"
               style={{ color }}
             >
               {clamped.toFixed(0)}
             </span>
             <span
               aria-hidden="true"
-              className="font-mono text-xs tabular-nums"
+              className="font-mono text-[13px] tabular-nums"
               style={{ color: "var(--ink-soft)" }}
             >
               /100
@@ -132,12 +132,12 @@ export default function ItchMeter({
       >
         <div
           aria-hidden="true"
-          className="flex-1 h-1.5 rounded-full border border-dashed"
+          className="flex-1 h-2 rounded-full border border-dashed"
           style={{ borderColor: "var(--line)", background: "transparent" }}
         />
         <span
           aria-hidden="true"
-          className="font-display text-sm tabular-nums shrink-0"
+          className="font-display text-base font-semibold tabular-nums shrink-0"
           style={{ color: "var(--ink-soft)" }}
         >
           N/A
@@ -165,17 +165,17 @@ export default function ItchMeter({
     >
       <div
         aria-hidden="true"
-        className="flex-1 h-1.5 rounded-full"
+        className="flex-1 h-2 rounded-full"
         style={{ background: "var(--line)" }}
       >
         <div
-          className="h-1.5 rounded-full transition-all"
+          className="h-2 rounded-full transition-all"
           style={{ width: `${clamped}%`, background: color }}
         />
       </div>
       <span
         aria-hidden="true"
-        className="font-display text-lg tabular-nums shrink-0"
+        className="font-display text-xl font-semibold tabular-nums shrink-0"
         style={{ color }}
       >
         {clamped.toFixed(0)}
