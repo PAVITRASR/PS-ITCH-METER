@@ -7,7 +7,7 @@ import {
 } from "../lib/apiValidation";
 import { fetchJinaReaderExcerpt } from "../lib/evidence/adapters/webSearch";
 import { enforceRateLimit } from "../lib/rateLimit";
-import { isSafePublicFetchUrl, safeHttpUrl } from "../lib/urlUtils";
+import { getFaviconUrl, isSafePublicFetchUrl, safeHttpUrl } from "../lib/urlUtils";
 
 test("1. safeHttpUrl permits public http/https and rejects credentials or unsafe schemes", () => {
   assert.equal(safeHttpUrl("https://example.com/path?q=1"), "https://example.com/path?q=1");
@@ -16,6 +16,11 @@ test("1. safeHttpUrl permits public http/https and rejects credentials or unsafe
   assert.equal(safeHttpUrl("https://trusted.com@evil.example/"), null);
   assert.equal(safeHttpUrl("javascript:alert(1)"), null);
   assert.equal(safeHttpUrl("data:text/html,hi"), null);
+  assert.equal(
+    getFaviconUrl("https://www.reddit.com/r/devops"),
+    "https://www.google.com/s2/favicons?domain=www.reddit.com&sz=32"
+  );
+  assert.equal(getFaviconUrl("http://localhost/"), null);
 });
 
 test("2. isSafePublicFetchUrl and Jina Reader reject loopback, RFC1918, metadata, internal hosts, and custom ports", async () => {

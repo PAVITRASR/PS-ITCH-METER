@@ -1,10 +1,28 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import {
   MAX_STATEMENT_LENGTH,
   MIN_STATEMENT_LENGTH,
   validateAnalyzerStatement,
 } from "@/lib/analysisUi";
+
+const PIPELINE_STEPS = [
+  { code: "01", label: "Classify", detail: "Domain, geography & search buckets", thresholdMs: 0 },
+  { code: "02", label: "Multi-Source Sweep", detail: "Registered & web source adapters", thresholdMs: 1800 },
+  { code: "03", label: "Pass 2 + Deep Read", detail: "Targeted complaints & Jina Reader", thresholdMs: 5500 },
+  { code: "04", label: "Verify & Score", detail: "Excerpt grounding & UX Itch Score", thresholdMs: 10500 },
+] as const;
+
+function getEstimatedStepIndex(elapsedMs: number): number {
+  let idx = 0;
+  for (let i = 0; i < PIPELINE_STEPS.length; i += 1) {
+    if (elapsedMs >= PIPELINE_STEPS[i].thresholdMs) {
+      idx = i;
+    }
+  }
+  return idx;
+}
 
 export default function AnalyzerForm({
   statement,
@@ -36,6 +54,25 @@ export default function AnalyzerForm({
     isRateLimited && retrySecondsLeft !== null && retrySecondsLeft > 0;
   const overLimit = validation.trimmedLength > MAX_STATEMENT_LENGTH;
   const disabled = loading || !validation.valid || coolingDown;
+
+  const [elapsedMs, setElapsedMs] = useState(0);
+
+  useEffect(() => {
+    if (!loading) return;
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      setElapsedMs(Date.now() - startedAt);
+    }, 300);
+    return () => window.clearInterval(timer);
+  }, [loading]);
+
+  const activeStep = loading ? getEstimatedStepIndex(elapsedMs) : 0;
+  const elapsedSeconds = loading ? (elapsedMs / 1000).toFixed(1) : "0.0";
+
+  const handleSubmit = () => {
+    setElapsedMs(0);
+    onSubmit();
+  };
 
   return (
     <section
@@ -88,7 +125,7 @@ export default function AnalyzerForm({
         <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
-            onClick={onSubmit}
+            onClick={handleSubmit}
             disabled={disabled}
             className="px-4 py-2 rounded-full text-sm font-medium disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
             style={{ background: "var(--ink)", color: "var(--paper-raised)" }}
@@ -140,17 +177,65 @@ export default function AnalyzerForm({
         <div
           role="status"
           aria-live="polite"
-          className="mt-4 p-4 rounded-lg border text-xs leading-relaxed"
+          className="mt-4 p-4 rounded-lg border space-y-3"
           style={{
             borderColor: "var(--line)",
             background: "var(--paper)",
-            color: "var(--ink-soft)",
           }}
         >
-          <span className="font-medium" style={{ color: "var(--ink)" }}>
-            Running open-domain evidence pipeline:{" "}
-          </span>
-          classifying domain &amp; geography, querying registered and web sources, enriching thin snippets, and validating citations against real excerpts (typically 10–25 seconds).
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="font-mono uppercase tracking-wider font-medium" style={{ color: "var(--ink)" }}>
+              Pipeline Executing · Estimated Stage Progress
+            </span>
+            <span className="font-mono tabular-nums" style={{ color: "var(--ink-soft)" }}>
+              {elapsedSeconds}s elapsed
+            </span>
+          </div>
+
+          <ol className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
+            {PIPELINE_STEPS.map((step, idx) => {
+              const isDone = idx < activeStep;
+              const isCurrent = idx === activeStep;
+              return (
+                <li
+                  key={step.code}
+                  className="p-2.5 rounded-md border text-xs transition-colors"
+                  style={{
+                    borderColor: isCurrent ? "var(--ink)" : "var(--line)",
+                    background: isCurrent
+                      ? "var(--paper-raised)"
+                      : isDone
+                        ? "var(--paper-raised)"
+                        : "transparent",
+                    opacity: idx > activeStep ? 0.65 : 1,
+                  }}
+                >
+                  <div className="flex items-center justify-between gap-2 font-mono">
+                    <span
+                      className="font-medium tabular-nums"
+                      style={{ color: isDone ? "var(--itch-low)" : "var(--ink)" }}
+                    >
+                      {step.code} {step.label}
+                    </span>
+                    <span
+                      aria-hidden="true"
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{
+                        background: isDone
+                          ? "var(--itch-low)"
+                          : isCurrent
+                            ? "var(--ink)"
+                            : "var(--line)",
+                      }}
+                    />
+                  </div>
+                  <p className="mt-1 leading-snug" style={{ color: "var(--ink-soft)" }}>
+                    {step.detail}
+                  </p>
+                </li>
+              );
+            })}
+          </ol>
         </div>
       )}
 
@@ -181,7 +266,7 @@ export default function AnalyzerForm({
           {!coolingDown && validation.valid && (
             <button
               type="button"
-              onClick={onSubmit}
+              onClick={handleSubmit}
               disabled={loading}
               className="px-3.5 py-1.5 rounded-full text-xs font-medium border focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)]"
               style={{ borderColor: "var(--ink)", color: "var(--ink)" }}

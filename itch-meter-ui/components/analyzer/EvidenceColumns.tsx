@@ -1,5 +1,6 @@
 "use client";
 
+import DomainFavicon from "@/components/DomainFavicon";
 import { safeHttpUrl } from "@/lib/urlUtils";
 import type { AnalysisResult, ValidatedEvidence } from "@/lib/evidence/types";
 
@@ -44,10 +45,10 @@ export function ValidatedEvidenceColumn({
                 style={{ borderColor: "var(--line)" }}
               >
                 <div
-                  className="flex flex-wrap items-center gap-1.5 text-xs mb-1"
+                  className="flex flex-wrap items-center gap-1.5 text-xs font-mono tabular-nums mb-1"
                   style={{ color: "var(--ink-soft)" }}
                 >
-                  <span className="uppercase tracking-wide font-medium">
+                  <span className="uppercase tracking-wide font-medium" style={{ color: "var(--ink)" }}>
                     {item.source_name}
                   </span>
                   <span>·</span>
@@ -55,9 +56,7 @@ export function ValidatedEvidenceColumn({
                   {item.published_at && (
                     <>
                       <span>·</span>
-                      <span className="font-mono">
-                        {item.published_at.slice(0, 10)}
-                      </span>
+                      <span>{item.published_at.slice(0, 10)}</span>
                     </>
                   )}
                   {item.freshness_note && (
@@ -73,10 +72,13 @@ export function ValidatedEvidenceColumn({
                     href={href}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="underline underline-offset-2 decoration-1 font-medium break-words focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] rounded-sm"
+                    className="inline-flex items-start gap-2 underline underline-offset-2 decoration-1 font-medium break-words focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ink)] rounded-sm"
                     style={{ color: "var(--ink)" }}
                   >
-                    {item.title}
+                    <span className="mt-0.5 shrink-0">
+                      <DomainFavicon url={href} />
+                    </span>
+                    <span>{item.title}</span>
                   </a>
                 ) : (
                   <span className="font-medium break-words">{item.title}</span>

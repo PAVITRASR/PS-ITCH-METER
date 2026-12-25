@@ -132,3 +132,21 @@ export function toSafePublicFetchUrl(rawUrl: string | null | undefined): string 
 export function isSafePublicFetchUrl(rawUrl: string | null | undefined): boolean {
   return toSafePublicFetchUrl(rawUrl) !== null;
 }
+
+/**
+ * Returns a Google S2 favicon endpoint URL (sz=32) for a validated public HTTP(S) URL,
+ * or null if the URL is invalid or lacks a public hostname.
+ */
+export function getFaviconUrl(rawUrl: string | null | undefined): string | null {
+  const safe = safeHttpUrl(rawUrl);
+  if (!safe) return null;
+  try {
+    const host = new URL(safe).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (!host || host === "localhost" || !host.includes(".")) {
+      return null;
+    }
+    return `https://www.google.com/s2/favicons?domain=${encodeURIComponent(host)}&sz=32`;
+  } catch {
+    return null;
+  }
+}
