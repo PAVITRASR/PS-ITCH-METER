@@ -19,7 +19,7 @@ import { executeOpenAlex } from "./openAlex";
 import { executePubMed } from "./pubmed";
 import { executeSecEdgar } from "./secEdgar";
 import { executeStackExchange } from "./stackExchange";
-import { executeWebSearch } from "./webSearch";
+import { buildTargetedWebUxQueries, executeWebSearch } from "./webSearch";
 
 const STACK_EXCHANGE_SITES: Record<string, string> = {
   se_money: "money",
@@ -61,7 +61,7 @@ function sanitizeAuditText(text: string): string {
 }
 
 const REVIEW_QUERY_PRIORITY_RE =
-  /\b(reddit|review|reviews|forum|g2|trustpilot|capterra|hacker\s*news)\b/i;
+  /\b(site:(?:reddit|capterra|g2|trustpilot|apps\.apple)|reddit|review|reviews|forum|g2|trustpilot|capterra|hacker\s*news)\b/i;
 
 function prioritizeReviewComplaints(complaints: string[]): string[] {
   const deduped = deduplicateQueries(complaints);
@@ -109,9 +109,11 @@ async function runSourceAdapter(
     case "github_issues":
       return executeGitHubIssues(source, queries);
     case "web_search": {
-      const complaintQueries = prioritizeReviewComplaints(
-        classification.search_queries.complaints ?? []
-      );
+      const targetedUx = buildTargetedWebUxQueries(classification);
+      const complaintQueries = deduplicateQueries([
+        ...targetedUx,
+        ...prioritizeReviewComplaints(classification.search_queries.complaints ?? []),
+      ]);
       return executeWebSearch(source, queries, { complaintQueries });
     }
     default:

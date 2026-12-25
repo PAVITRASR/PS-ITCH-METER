@@ -1,5 +1,5 @@
 import { toSafePublicFetchUrl } from "../../urlUtils";
-import type { RawCandidate, SourceDefinition } from "../types";
+import type { DomainClassification, RawCandidate, SourceDefinition } from "../types";
 import {
   fetchJsonWithTimeout,
   settleQueryTasks,
@@ -14,15 +14,23 @@ const TAVILY_SEARCH_URL = "https://api.tavily.com/search";
 const JINA_READER_PREFIX = "https://r.jina.ai/";
 export const DEFAULT_JINA_TIMEOUT_MS = 4500;
 
-const ALWAYS_COMMUNITY_HOSTS = ["reddit.com", "news.ycombinator.com"];
+const ALWAYS_COMMUNITY_HOSTS = ["reddit.com", "news.ycombinator.com", "quora.com"];
 const REVIEW_PATH_HOSTS = [
   "g2.com",
   "trustpilot.com",
   "capterra.com",
   "trustradius.com",
+  "softwareadvice.com",
   "apps.shopify.com",
   "addons.mozilla.org",
   "wordpress.org",
+];
+const QA_QUESTION_HOSTS = [
+  "stackexchange.com",
+  "stackoverflow.com",
+  "superuser.com",
+  "serverfault.com",
+  "askubuntu.com",
 ];
 
 function matchesHost(host: string, domain: string): boolean {
@@ -31,9 +39,10 @@ function matchesHost(host: string, domain: string): boolean {
 
 /**
  * Returns true only for community discussion threads and product review pages
- * (e.g., reddit.com, news.ycombinator.com, chromewebstore.google.com .../reviews,
- * g2.com .../reviews, trustpilot.com .../review/...), keeping commercial product
- * landing pages strictly outside user_experience evidence.
+ * (e.g., reddit.com, news.ycombinator.com, quora.com, stackexchange.com /questions/,
+ * github.com /issues|/pull|/discussions, chromewebstore .../reviews, apps.apple.com reviews,
+ * g2.com .../reviews, capterra.com .../reviews, trustpilot.com .../review/...),
+ * keeping commercial product landing pages strictly outside user_experience evidence.
  */
 export function isCommunityOrReviewUrl(rawUrl: string): boolean {
   try {
@@ -43,8 +52,50 @@ export function isCommunityOrReviewUrl(rawUrl: string): boolean {
     }
     const host = parsed.hostname.toLowerCase();
     const path = parsed.pathname.toLowerCase();
+    const search = parsed.search.toLowerCase();
+    const hash = parsed.hash.toLowerCase();
 
     if (ALWAYS_COMMUNITY_HOSTS.some((d) => matchesHost(host, d))) {
+      return true;
+    }
+
+    if (
+      host === "github.com" ||
+      host === "www.github.com" ||
+      host === "gist.github.com"
+    ) {
+      const segments = path.split("/").filter(Boolean);
+      if (
+        (segments.length === 1 &&
+          /^(?:issues|pulls?|discussions)$/i.test(segments[0])) ||
+        (segments.length >= 3 &&
+          /^(?:issues|pulls?|discussions)$/i.test(segments[2]))
+      ) {
+        return true;
+      }
+    }
+
+    if (
+      QA_QUESTION_HOSTS.some((d) => matchesHost(host, d)) &&
+      path.includes("/questions/")
+    ) {
+      return true;
+    }
+
+    if (
+      host === "apps.apple.com" &&
+      (path.includes("/review") ||
+        search.includes("review") ||
+        hash.includes("review"))
+    ) {
+      return true;
+    }
+
+    if (
+      host === "play.google.com" &&
+      path.startsWith("/store/apps") &&
+      (path.includes("/review") || search.includes("review"))
+    ) {
       return true;
     }
 
@@ -55,6 +106,13 @@ export function isCommunityOrReviewUrl(rawUrl: string): boolean {
       return path.includes("/reviews");
     }
 
+    if (
+      matchesHost(host, "producthunt.com") &&
+      (path.includes("/discussions") || path.includes("/reviews"))
+    ) {
+      return true;
+    }
+
     if (REVIEW_PATH_HOSTS.some((d) => matchesHost(host, d))) {
       return path.includes("/review");
     }
@@ -63,6 +121,115 @@ export function isCommunityOrReviewUrl(rawUrl: string): boolean {
   } catch {
     return false;
   }
+}
+
+const PURE_DEV_TECH_DOMAINS = new Set([
+  "technology",
+  "devtools",
+  "cybersecurity",
+  "developer_tools",
+  "software_engineering",
+]);
+
+const CONSUMER_OR_ACCESSIBILITY_SIGNAL_RE =
+  /\b(accessibility|assistive|eye[- ]gaze|gaze|screen\s+reader|disability|disabled|dyslexia|flashcards?|spaced\s+repetition|hardware|patient|medication|caregiver|hospital|clinic|india|gst|retailers?|small\s+business)\b/i;
+
+const APP_OR_CONSUMER_DOMAINS = new Set([
+  "education",
+  "healthcare",
+  "accessibility",
+  "assistive_tech",
+  "assistive_technology",
+  "fashion_retail",
+  "tourism",
+  "sports",
+]);
+
+function extractCleanUxTopic(classification: DomainClassification): string {
+  const candidates = [
+    ...(classification.search_queries.user_experience ?? []),
+    ...(classification.search_queries.complaints ?? []),
+    ...(classification.search_queries.authoritative ?? []),
+    ...(classification.search_queries.direct ?? []),
+  ];
+
+  for (const raw of candidates) {
+    const cleaned = raw
+      .replace(/\bsite:[^\s]+/gi, " ")
+      .replace(/\b(?:OR|AND)\b/g, " ")
+      .replace(
+        /\b(?:review|reviews|reddit|capterra|trustpilot|g2|frustrating|alternative|problems?|complaints?|issues?|missing|workaround)\b/gi,
+        " "
+      )
+      .replace(/["'()]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+
+    const words = cleaned.split(" ").filter((w) => w.length >= 2);
+    if (words.length >= 2) {
+      return words.slice(0, 4).join(" ");
+    }
+  }
+
+  return (classification.domain_label || classification.domain)
+    .replace(/[^a-z0-9\s]/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/**
+ * Generates targeted user-experience web search queries for non-tech, consumer,
+ * education, healthcare, accessibility, and SMB/regional domains hitting real
+ * community and software/app review platforms (Reddit, Capterra, G2, Trustpilot, App Store).
+ */
+export function buildTargetedWebUxQueries(
+  classification: DomainClassification
+): string[] {
+  const domainLower = classification.domain.trim().toLowerCase();
+  const subdomainLower = (classification.subdomain ?? "").trim().toLowerCase();
+  const signalText = [
+    classification.reasoning,
+    classification.subdomain ?? "",
+    ...(classification.search_queries.user_experience ?? []),
+    ...(classification.search_queries.complaints ?? []),
+  ].join(" ");
+
+  const isPureDevTech =
+    PURE_DEV_TECH_DOMAINS.has(domainLower) &&
+    !CONSUMER_OR_ACCESSIBILITY_SIGNAL_RE.test(signalText) &&
+    !["accessibility", "assistive_tech", "assistive_technology"].includes(
+      subdomainLower
+    );
+
+  if (isPureDevTech) {
+    return [];
+  }
+
+  const baseTopic = extractCleanUxTopic(classification);
+  if (!baseTopic) return [];
+
+  const geoRaw = classification.geographic_context?.trim() ?? "";
+  const geoLower = geoRaw.toLowerCase();
+  const hasSpecificGeo =
+    Boolean(geoRaw) && geoLower !== "global" && geoLower !== "unknown";
+  const topicWithGeo =
+    hasSpecificGeo && !baseTopic.toLowerCase().includes(geoLower)
+      ? `${baseTopic} ${geoRaw}`
+      : baseTopic;
+
+  const isAppOrConsumer =
+    APP_OR_CONSUMER_DOMAINS.has(domainLower) ||
+    CONSUMER_OR_ACCESSIBILITY_SIGNAL_RE.test(subdomainLower) ||
+    /\b(accessibility|eye[- ]gaze|flashcard|patient|caregiver)\b/i.test(
+      signalText
+    );
+
+  const communityQuery = `site:reddit.com ${topicWithGeo} issue OR problem OR frustrating OR alternative`;
+  const reviewQuery = isAppOrConsumer
+    ? `(site:apps.apple.com OR site:trustpilot.com OR site:capterra.com OR site:g2.com) ${topicWithGeo} review missing OR frustrating OR problem`
+    : `(site:capterra.com OR site:g2.com OR site:trustpilot.com) ${topicWithGeo} review issue OR missing OR frustrating`;
+
+  return [communityQuery, reviewQuery];
 }
 
 type ExaSearchResponse = {

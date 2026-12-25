@@ -37,19 +37,24 @@ function reconstructAbstract(
   return words.filter(Boolean).join(" ");
 }
 
-async function fetchOpenAlexQuery(query: string): Promise<OpenAlexWork[]> {
+export function buildOpenAlexUrl(query: string, apiKey?: string): string {
   const params = new URLSearchParams({
     search: query,
     "per-page": "6",
     select:
       "id,title,publication_date,doi,primary_location,abstract_inverted_index",
   });
-  const apiKey = process.env.OPENALEX_API_KEY?.trim();
-  if (apiKey) params.set("api_key", apiKey);
+  const resolvedKey =
+    apiKey !== undefined ? apiKey.trim() : process.env.OPENALEX_API_KEY?.trim();
+  if (resolvedKey) {
+    params.set("api_key", resolvedKey);
+  }
+  return `${OPENALEX_URL}?${params}`;
+}
 
-  const data = await fetchJsonWithTimeout<{ results?: OpenAlexWork[] }>(
-    `${OPENALEX_URL}?${params}`
-  );
+async function fetchOpenAlexQuery(query: string): Promise<OpenAlexWork[]> {
+  const url = buildOpenAlexUrl(query);
+  const data = await fetchJsonWithTimeout<{ results?: OpenAlexWork[] }>(url);
   if (!data || typeof data !== "object" || !Array.isArray(data.results)) {
     throw new Error(
       "OpenAlex returned unexpected response shape (missing results array)"
@@ -67,6 +72,7 @@ export async function executeOpenAlex(
     return { candidates: [], executed_queries: [], partial_errors: [] };
   }
 
+  const hasApiKey = Boolean(process.env.OPENALEX_API_KEY?.trim());
   const seenIds = new Set<string>();
   const works: OpenAlexWork[] = [];
   const executedQueries: string[] = [primaryQuery];
@@ -76,10 +82,13 @@ export async function executeOpenAlex(
   try {
     primaryWorks = await fetchOpenAlexQuery(primaryQuery);
   } catch (err) {
-    throw new AdapterExecutionError(
-      err instanceof Error ? err.message : "OpenAlex primary query failed",
-      executedQueries
-    );
+    const rawMsg =
+      err instanceof Error ? err.message : "OpenAlex primary query failed";
+    const annotatedMsg =
+      !hasApiKey && /\b429\b/.test(rawMsg)
+        ? `${rawMsg} (OPENALEX_API_KEY is unset; configure OPENALEX_API_KEY to raise quota)`
+        : rawMsg;
+    throw new AdapterExecutionError(annotatedMsg, executedQueries);
   }
 
   for (const w of primaryWorks) {

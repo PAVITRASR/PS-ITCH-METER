@@ -11,11 +11,25 @@ import {
 } from "../lib/evidence/adapters/hackerNews";
 import {
   buildPass2ComplaintQueries,
+  buildTargetedWebUxQueries,
   enrichThinCandidatesWithJinaReader,
   executeWebSearch,
   fetchJinaReaderExcerpt,
   isCommunityOrReviewUrl,
 } from "../lib/evidence/adapters/webSearch";
+import {
+  buildOpenAlexUrl,
+  executeOpenAlex,
+} from "../lib/evidence/adapters/openAlex";
+import {
+  DEFAULT_GROQ_RETRY_WAIT_MS,
+  FALLBACK_GROQ_MODEL,
+  MAX_GROQ_RETRY_WAIT_MS,
+  PRIMARY_GROQ_MODEL,
+  callGroqJson,
+  getGroqFallbackNote,
+  parseGroqRetryAfterMs,
+} from "../lib/evidence/groqClient";
 import { analyzeProblemStatement } from "../lib/evidence/analyzer";
 import {
   ensureReviewForumComplaintQuery,
@@ -30,12 +44,18 @@ import type {
 } from "../lib/evidence/types";
 import {
   AUTH_BASE_QUOTA,
+  AUTHORITATIVE_ONLY_DISCLAIMER,
   GITHUB_REPOS_CAP_WITH_WEB,
   GLOBAL_EVAL_CAP,
   UX_BASE_QUOTA,
   WEB_SEARCH_EVAL_CAP,
+  filterValidExistingSolutionItems,
+  groundGapExplanation,
   hasMetadataOnlyPopulationMismatch,
+  isBugOrIssueReportTitle,
+  isDisallowedExistingSolutionUrl,
   prevalidateCandidates,
+  resolveExistingSolutionsSummary,
   sanitizeGapExplanation,
   selectBalancedEvalCandidates,
   stripInternalCandidateIndices,
@@ -1909,5 +1929,698 @@ test("16. validator strips leaked #N indices, rejects metadata-only cohort misma
     globalThis.fetch = origFetch;
     if (origKey === undefined) delete process.env.GROQ_API_KEY;
     else process.env.GROQ_API_KEY = origKey;
+  }
+});
+
+test("17. Existing Solutions filter rejects GitHub issues/pull/discussions & bug-report titles, keeps valid repos/tools, and grounds summary narrative", async () => {
+  // Part A: Direct URL and bug-title predicate checks
+  assert.equal(isDisallowedExistingSolutionUrl("https://github.com/vercel/turborepo"), false);
+  assert.equal(isDisallowedExistingSolutionUrl("https://github.com/vercel/next.js/blob/main/README.md"), false);
+  assert.equal(isDisallowedExistingSolutionUrl("https://vercel.com/docs/caching"), false);
+  assert.equal(isDisallowedExistingSolutionUrl("https://github.com/vercel/next.js/issues/54321"), true);
+  assert.equal(isDisallowedExistingSolutionUrl("https://github.com/vercel/next.js/pull/9876"), true);
+  assert.equal(isDisallowedExistingSolutionUrl("https://github.com/vercel/next.js/discussions/4321"), true);
+
+  assert.equal(isBugOrIssueReportTitle("Preview Server Action POST returns stale x-vercel-cache: HIT from another deployment"), true);
+  assert.equal(isBugOrIssueReportTitle("Vercel Preview Build Error"), true);
+  assert.equal(isBugOrIssueReportTitle("[Bug] Hydration mismatch on SSR"), true);
+  assert.equal(isBugOrIssueReportTitle("Issue #4212: Next.js cache not invalidating"), true);
+  assert.equal(isBugOrIssueReportTitle("Vercel"), false);
+  assert.equal(isBugOrIssueReportTitle("vercel/turborepo"), false);
+  assert.equal(isBugOrIssueReportTitle("Sentry Error Monitoring"), false);
+
+  // Part B: filterValidExistingSolutionItems keeps valid repos/tools and drops issues/PRs/discussions/bugs
+  const filtered = filterValidExistingSolutionItems([
+    {
+      name: "Vercel Skew Protection",
+      coverage: "direct",
+      summary: "Built-in deployment skew handling.",
+      source_urls: [
+        "https://vercel.com/docs/deployments/skew-protection",
+        "https://github.com/vercel/next.js/issues/54321",
+      ],
+    },
+    {
+      name: "Turborepo",
+      coverage: "open_source",
+      summary: "Monorepo remote build cache.",
+      source_urls: ["https://github.com/vercel/turborepo"],
+    },
+    {
+      name: "Preview Server Action POST returns stale x-vercel-cache: HIT from another deployment",
+      coverage: "direct",
+      summary: "Bug thread describing stale cache.",
+      source_urls: ["https://github.com/vercel/next.js/issues/54321"],
+    },
+    {
+      name: "Vercel Preview Build Error",
+      coverage: "direct",
+      summary: "Build error report.",
+      source_urls: ["https://github.com/vercel/next.js/discussions/4321"],
+    },
+    {
+      name: "Next Cache PR Fix",
+      coverage: "open_source",
+      summary: "PR addressing preview cache header.",
+      source_urls: ["https://github.com/vercel/next.js/pull/9876"],
+    },
+  ]);
+
+  assert.equal(filtered.length, 2);
+  assert.deepEqual(
+    filtered.map((f) => f.name),
+    ["Vercel Skew Protection", "Turborepo"]
+  );
+  assert.deepEqual(filtered[0].source_urls, [
+    "https://vercel.com/docs/deployments/skew-protection",
+  ]);
+
+  // Part C: resolveExistingSolutionsSummary stays synchronized with all 4 matrix items
+  const webSearch = getSourceById("web_search")!;
+  const ghRepos = getSourceById("github_repos")!;
+  const hn = getSourceById("hacker_news")!;
+  const cls = makeClassification({
+    domain: "devtools",
+    domain_label: "Developer Tools",
+  });
+
+  const audit: SearchAuditEntry[] = [webSearch, ghRepos, hn].map((s) => ({
+    source_id: s.id,
+    source_name: s.name,
+    evidence_category: s.evidence_category,
+    queries_executed: ["deployment cache preview"],
+    raw_count: 1,
+    accepted_count: 0,
+    rejected_count: 0,
+    limitations: s.technical_limitations,
+  }));
+
+  const pre = prevalidateCandidates(
+    [
+      {
+        source_id: webSearch.id,
+        source_name: webSearch.name,
+        source_type: webSearch.source_type,
+        evidence_category: "authoritative",
+        credibility: "medium",
+        url: "https://vercel.com/docs/skew-protection",
+        title: "Vercel Skew Protection Docs",
+        excerpt: "Official documentation on version skew protection across deployments.",
+        excerpt_kind: "source_body",
+        published_at: "2026-01-10T00:00:00Z",
+      },
+      {
+        source_id: webSearch.id,
+        source_name: webSearch.name,
+        source_type: webSearch.source_type,
+        evidence_category: "authoritative",
+        credibility: "medium",
+        url: "https://netlify.com/docs/skew",
+        title: "Netlify Atomic Deploys",
+        excerpt: "Atomic deployment snapshots prevent cross-version asset drift.",
+        excerpt_kind: "source_body",
+        published_at: "2026-01-11T00:00:00Z",
+      },
+      {
+        source_id: webSearch.id,
+        source_name: webSearch.name,
+        source_type: webSearch.source_type,
+        evidence_category: "authoritative",
+        credibility: "medium",
+        url: "https://cloudflare.com/workers/deployments",
+        title: "Cloudflare Gradual Deployments",
+        excerpt: "Versioned routing across edge worker deployments.",
+        excerpt_kind: "source_body",
+        published_at: "2026-01-12T00:00:00Z",
+      },
+      {
+        source_id: ghRepos.id,
+        source_name: ghRepos.name,
+        source_type: ghRepos.source_type,
+        evidence_category: "authoritative",
+        credibility: "high",
+        url: "https://github.com/vercel/turborepo",
+        title: "vercel/turborepo (27400 stars)",
+        excerpt: "Monorepo build cache and deployment pipeline acceleration.",
+        excerpt_kind: "structured_record",
+        published_at: "2026-02-01T00:00:00Z",
+        points: 27400,
+      },
+      {
+        source_id: hn.id,
+        source_name: hn.name,
+        source_type: hn.source_type,
+        evidence_category: "user_experience",
+        credibility: "medium",
+        url: "https://news.ycombinator.com/item?id=881122",
+        title: "Unrelated Hacker News post about vintage keyboards",
+        excerpt: "Mechanical switch restoration discussion unrelated to cloud deploys.",
+        excerpt_kind: "source_body",
+        published_at: "2026-02-10T00:00:00Z",
+      },
+    ],
+    [webSearch, ghRepos, hn],
+    audit
+  );
+
+  const origFetch = globalThis.fetch;
+  const origKey = process.env.GROQ_API_KEY;
+  process.env.GROQ_API_KEY = "test-groq-key";
+  globalThis.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                evaluations: [
+                  { index: 0, domain_match: true, problem_relevant: true, relationship: "Skew protection docs.", reject_reason: null },
+                  { index: 1, domain_match: true, problem_relevant: true, relationship: "Atomic deploy docs.", reject_reason: null },
+                  { index: 2, domain_match: true, problem_relevant: true, relationship: "Gradual deploy docs.", reject_reason: null },
+                  { index: 3, domain_match: true, problem_relevant: true, relationship: "Turborepo repo.", reject_reason: null },
+                  { index: 4, domain_match: false, problem_relevant: false, relationship: "", reject_reason: "Off-topic mechanical keyboards" },
+                ],
+                gap_verdict: "insufficient_evidence",
+                // Simulate Groq leaking the rejected HN post AND listing only 1 of 4 solutions
+                gap_explanation:
+                  'A Hacker News post ("Unrelated Hacker News post about vintage keyboards") did not show deploy pain, while Vercel Skew Protection docs cover version skew.',
+                existing_solutions: "Vercel Skew Protection",
+                affected_users: "Web engineers",
+                existing_solution_items: [
+                  {
+                    name: "Vercel Skew Protection",
+                    coverage: "direct",
+                    summary: "Deployment version skew protection.",
+                    source_urls: ["https://vercel.com/docs/skew-protection"],
+                  },
+                  {
+                    name: "Netlify Atomic Deploys",
+                    coverage: "direct",
+                    summary: "Atomic deploy snapshots.",
+                    source_urls: ["https://netlify.com/docs/skew"],
+                  },
+                  {
+                    name: "Cloudflare Gradual Deployments",
+                    coverage: "adjacent",
+                    summary: "Versioned edge routing.",
+                    source_urls: ["https://cloudflare.com/workers/deployments"],
+                  },
+                  {
+                    name: "Turborepo",
+                    coverage: "open_source",
+                    summary: "Monorepo build cache.",
+                    source_urls: ["https://github.com/vercel/turborepo"],
+                  },
+                  {
+                    name: "Vercel Preview Build Error",
+                    coverage: "direct",
+                    summary: "Bug report that must be filtered.",
+                    source_urls: ["https://github.com/vercel/turborepo"],
+                  },
+                ],
+                unmet_pain_items: [],
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200 }
+    );
+
+  try {
+    const validated = await validateAndSynthesizeEvidence(
+      "Preview deployments suffer from version skew and build cache errors.",
+      cls,
+      pre.prevalidated,
+      pre.auditEntries,
+      pre.rejected
+    );
+
+    // 4 valid solutions remain; bug report dropped
+    assert.equal(validated.existingSolutionItems.length, 4);
+    assert.equal(
+      validated.existingSolutions,
+      "Vercel Skew Protection, Netlify Atomic Deploys, Cloudflare Gradual Deployments, Turborepo"
+    );
+
+    // gapExplanation must not mention rejected HN post/title when 0 UX passed, and must keep disclaimer
+    assert.doesNotMatch(validated.gapExplanation, /vintage keyboards|Hacker News/i);
+    assert.ok(validated.gapExplanation.includes(AUTHORITATIVE_ONLY_DISCLAIMER));
+
+    // Direct helper coverage checks
+    const summaryFallback = resolveExistingSolutionsSummary(
+      "Vercel Preview Build Error",
+      [],
+      validated.accepted,
+      validated.rejected
+    );
+    assert.notEqual(summaryFallback, "Vercel Preview Build Error");
+
+    const grounded = groundGapExplanation(
+      'Unrelated Hacker News post about vintage keyboards was checked.',
+      "insufficient_evidence",
+      validated.accepted,
+      validated.rejected
+    );
+    assert.doesNotMatch(grounded, /vintage keyboards|Hacker News/i);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origKey === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = origKey;
+  }
+});
+
+test("18. Groq 429 waits capped retry-after delay and succeeds on single primary-model retry", async () => {
+  assert.equal(parseGroqRetryAfterMs(null), DEFAULT_GROQ_RETRY_WAIT_MS);
+  assert.equal(parseGroqRetryAfterMs("invalid"), DEFAULT_GROQ_RETRY_WAIT_MS);
+  assert.equal(parseGroqRetryAfterMs("2"), 2000);
+  assert.equal(parseGroqRetryAfterMs("12"), MAX_GROQ_RETRY_WAIT_MS);
+
+  const origFetch = globalThis.fetch;
+  const origKey = process.env.GROQ_API_KEY;
+  process.env.GROQ_API_KEY = "test-groq-key";
+
+  const modelsCalled: string[] = [];
+  const waitsMs: number[] = [];
+
+  globalThis.fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
+    modelsCalled.push(body.model ?? "");
+
+    if (modelsCalled.length === 1) {
+      return new Response("Rate limit exceeded", {
+        status: 429,
+        statusText: "Too Many Requests",
+        headers: { "retry-after": "15" },
+      });
+    }
+
+    return new Response(
+      JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ ok: true }) } }],
+      }),
+      { status: 200 }
+    );
+  };
+
+  try {
+    const result = await callGroqJson<{ ok: boolean }>("test prompt", {
+      sleepFn: async (ms) => {
+        waitsMs.push(ms);
+      },
+    });
+    assert.deepEqual(result, { ok: true });
+    assert.deepEqual(modelsCalled, [PRIMARY_GROQ_MODEL, PRIMARY_GROQ_MODEL]);
+    assert.deepEqual(waitsMs, [MAX_GROQ_RETRY_WAIT_MS]);
+    assert.equal(getGroqFallbackNote(result), null);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origKey === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = origKey;
+  }
+});
+
+test("19. Groq persistent 429 falls back once to openai/gpt-oss-20b and records a clear note", async () => {
+  const origFetch = globalThis.fetch;
+  const origKey = process.env.GROQ_API_KEY;
+  process.env.GROQ_API_KEY = "test-groq-key";
+
+  const modelsCalled: string[] = [];
+  const waitsMs: number[] = [];
+  const recordedNotes: string[] = [];
+
+  globalThis.fetch = async (_input, init) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
+    const model = body.model ?? "";
+    modelsCalled.push(model);
+
+    if (model === PRIMARY_GROQ_MODEL) {
+      return new Response("Rate limit exceeded", {
+        status: 429,
+        statusText: "Too Many Requests",
+      });
+    }
+
+    return new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({ answer: "served from fallback" }),
+            },
+          },
+        ],
+      }),
+      { status: 200 }
+    );
+  };
+
+  try {
+    const result = await callGroqJson<{ answer: string }>("test prompt", {
+      sleepFn: async (ms) => {
+        waitsMs.push(ms);
+      },
+      onFallback: (note) => recordedNotes.push(note),
+    });
+
+    assert.equal(result.answer, "served from fallback");
+    assert.deepEqual(modelsCalled, [
+      PRIMARY_GROQ_MODEL,
+      PRIMARY_GROQ_MODEL,
+      FALLBACK_GROQ_MODEL,
+    ]);
+    assert.deepEqual(waitsMs, [DEFAULT_GROQ_RETRY_WAIT_MS]);
+    assert.equal(recordedNotes.length, 1);
+    assert.match(recordedNotes[0], /openai\/gpt-oss-20b/);
+    assert.equal(getGroqFallbackNote(result), recordedNotes[0]);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origKey === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = origKey;
+  }
+});
+
+test("20. Groq non-429 client errors (401/403/400) fail immediately without retry or fallback", async () => {
+  const origFetch = globalThis.fetch;
+  const origKey = process.env.GROQ_API_KEY;
+  process.env.GROQ_API_KEY = "bad-key";
+
+  let fetchCount = 0;
+  let sleepCalled = false;
+
+  globalThis.fetch = async () => {
+    fetchCount += 1;
+    return new Response("Unauthorized", {
+      status: 401,
+      statusText: "Unauthorized",
+    });
+  };
+
+  try {
+    await assert.rejects(
+      () =>
+        callGroqJson("test prompt", {
+          sleepFn: async () => {
+            sleepCalled = true;
+          },
+        }),
+      /Groq API error \(401\)/
+    );
+    assert.equal(fetchCount, 1);
+    assert.equal(sleepCalled, false);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origKey === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = origKey;
+  }
+});
+
+test("21. OpenAlex URL builder attaches api_key when set, omits it when unset, and reports clear unauthenticated 429 note", async () => {
+  const origOaKey = process.env.OPENALEX_API_KEY;
+  const origFetch = globalThis.fetch;
+
+  try {
+    delete process.env.OPENALEX_API_KEY;
+    const unauthUrl = new URL(buildOpenAlexUrl("elderly medication adherence"));
+    assert.equal(unauthUrl.searchParams.has("api_key"), false);
+    assert.equal(unauthUrl.searchParams.has("mailto"), false);
+
+    process.env.OPENALEX_API_KEY = "oa_test_secret_key";
+    const authUrl = new URL(buildOpenAlexUrl("elderly medication adherence"));
+    assert.equal(authUrl.searchParams.get("api_key"), "oa_test_secret_key");
+    assert.equal(authUrl.searchParams.has("mailto"), false);
+
+    // Explicit empty override omits api_key even if env var exists
+    const forcedUnauthUrl = new URL(buildOpenAlexUrl("elderly medication adherence", ""));
+    assert.equal(forcedUnauthUrl.searchParams.has("api_key"), false);
+
+    // Unauthenticated 429 surfaces clear diagnostic message mentioning OPENALEX_API_KEY is unset
+    delete process.env.OPENALEX_API_KEY;
+    const openAlex = getSourceById("openalex")!;
+    globalThis.fetch = async () =>
+      new Response("Too Many Requests", {
+        status: 429,
+        statusText: "Too Many Requests",
+      });
+
+    await assert.rejects(
+      () => executeOpenAlex(openAlex, ["elderly medication adherence"]),
+      /429.*OPENALEX_API_KEY is unset/i
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origOaKey === undefined) delete process.env.OPENALEX_API_KEY;
+    else process.env.OPENALEX_API_KEY = origOaKey;
+  }
+});
+
+test("22. buildTargetedWebUxQueries generates feedback-platform queries for Education, Healthcare, Accessibility, and Finance/India", async () => {
+  // Pure dev-tools domain returns [] (no change to dev workflow)
+  assert.deepEqual(
+    buildTargetedWebUxQueries(makeClassification({ domain: "technology", subdomain: "developer_tools" })),
+    []
+  );
+
+  const eduQueries = buildTargetedWebUxQueries(
+    makeClassification({
+      domain: "education",
+      domain_label: "Education",
+      subdomain: "learning_management",
+      search_queries: {
+        authoritative: ["spaced repetition flashcards"],
+        user_experience: ["flashcard study fatigue"],
+        direct: ["spaced repetition flashcard app"],
+        adjacent: ["manual quizlet flashcards"],
+        complaints: ["flashcard app frustrating"],
+      },
+    })
+  );
+  assert.equal(eduQueries.length, 2);
+  assert.match(eduQueries[0], /site:reddit\.com.*flashcard/i);
+  assert.match(eduQueries[1], /site:apps\.apple\.com.*site:trustpilot\.com/i);
+
+  const hcQueries = buildTargetedWebUxQueries(
+    makeClassification({
+      domain: "healthcare",
+      domain_label: "Healthcare",
+      subdomain: "patient_experience",
+      search_queries: {
+        authoritative: ["elderly medication adherence"],
+        user_experience: ["pill reminder confusion"],
+        direct: ["medication reminder app"],
+        adjacent: ["paper pill chart"],
+        complaints: ["pill reminder frustrating"],
+      },
+    })
+  );
+  assert.equal(hcQueries.length, 2);
+  assert.match(hcQueries[0], /site:reddit\.com.*pill reminder/i);
+  assert.match(hcQueries[1], /site:apps\.apple\.com/i);
+
+  const a11yQueries = buildTargetedWebUxQueries(
+    makeClassification({
+      domain: "technology",
+      domain_label: "Accessibility Hardware",
+      subdomain: "accessibility",
+      reasoning: "Eye-gaze assistive hardware cursor drift.",
+      search_queries: {
+        authoritative: ["eye gaze assistive hardware"],
+        user_experience: ["eye gaze fatigue"],
+        direct: ["eye tracking hardware"],
+        adjacent: ["head mouse alternative"],
+        complaints: ["eye gaze frustrating"],
+      },
+    })
+  );
+  assert.equal(a11yQueries.length, 2);
+  assert.match(a11yQueries[0], /site:reddit\.com.*eye gaze/i);
+  assert.match(a11yQueries[1], /site:apps\.apple\.com|site:g2\.com/i);
+
+  const indiaFinQueries = buildTargetedWebUxQueries(
+    makeClassification({
+      domain: "finance",
+      domain_label: "Finance",
+      subdomain: "small_business_tax",
+      geographic_context: "India",
+      search_queries: {
+        authoritative: ["GST filing compliance"],
+        user_experience: ["GST invoice filing small retailer"],
+        direct: ["GST billing software India"],
+        adjacent: ["excel GST reconciliation"],
+        complaints: ["GST software frustrating"],
+      },
+    })
+  );
+  assert.equal(indiaFinQueries.length, 2);
+  assert.match(indiaFinQueries[0], /site:reddit\.com.*GST.*India/i);
+  assert.match(indiaFinQueries[1], /site:capterra\.com.*site:g2\.com.*site:trustpilot\.com.*India/i);
+
+  // Verify retrieveCandidatesFromSources dispatches targeted UX queries to Exa/Tavily for Finance/India
+  const webSearch = getSourceById("web_search")!;
+  const origFetch = globalThis.fetch;
+  const origExa = process.env.EXA_API_KEY;
+  process.env.EXA_API_KEY = "test-exa-key";
+
+  const seenExaQueries: string[] = [];
+  globalThis.fetch = async (input, init) => {
+    const url = getUrl(input);
+    if (url.includes("api.exa.ai/search")) {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { query?: string };
+      if (body.query) seenExaQueries.push(body.query);
+      return new Response(JSON.stringify({ results: [] }), { status: 200 });
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  try {
+    await retrieveCandidatesFromSources(
+      [webSearch],
+      makeClassification({
+        domain: "finance",
+        domain_label: "Finance",
+        subdomain: "small_business_tax",
+        geographic_context: "India",
+        search_queries: {
+          authoritative: ["GST filing compliance"],
+          user_experience: ["GST invoice reconciliation"],
+          direct: ["GST billing software India"],
+          adjacent: ["excel GST tally"],
+          complaints: ["GST filing frustrating"],
+        },
+      })
+    );
+    assert.ok(seenExaQueries.some((q) => q.includes("site:reddit.com")));
+    assert.ok(seenExaQueries.some((q) => q.includes("site:capterra.com")));
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origExa === undefined) delete process.env.EXA_API_KEY;
+    else process.env.EXA_API_KEY = origExa;
+  }
+});
+
+test("23. Feedback/forum URLs (Reddit, Capterra, Trustpilot, G2, App Store reviews, Quora) route strictly as UX and never into Existing Solutions", async () => {
+  const feedbackUrls = [
+    "https://www.reddit.com/r/medicalschoolanki/comments/xyz/anki_mobile_sync/",
+    "https://www.capterra.com/p/188923/Zoho-Books/reviews/",
+    "https://www.trustpilot.com/review/cleartax.in",
+    "https://www.g2.com/products/tallyprime/reviews",
+    "https://apps.apple.com/us/app/anki-mobile-flashcards/id373493387?see-all=reviews",
+    "https://www.quora.com/Why-is-GST-filing-hard-for-small-kirana-stores",
+    "https://academia.stackexchange.com/questions/99881/spaced-repetition-burnout",
+  ];
+  for (const u of feedbackUrls) {
+    assert.equal(isCommunityOrReviewUrl(u), true, `Expected UX community/review URL: ${u}`);
+  }
+
+  // Commercial product / store overview without reviews stays authoritative (not UX)
+  assert.equal(
+    isCommunityOrReviewUrl("https://apps.apple.com/us/app/anki-mobile-flashcards/id373493387"),
+    false
+  );
+  assert.equal(
+    isCommunityOrReviewUrl("https://www.zoho.com/in/books/gst-software/"),
+    false
+  );
+
+  // Verify executeWebSearch + prevalidateCandidates tags all feedback domains as user_experience
+  // and filterValidExistingSolutionItems blocks them from Existing Solutions
+  const webSearch = getSourceById("web_search")!;
+  const origFetch = globalThis.fetch;
+  const origExa = process.env.EXA_API_KEY;
+  process.env.EXA_API_KEY = "test-exa-key";
+
+  globalThis.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        results: [
+          {
+            url: "https://www.reddit.com/r/IndianRetail/comments/101/gst_pain/",
+            title: "Small retail shop GST reconciliation errors every month",
+            highlights: ["Small shop owners complain invoice mismatch penalties block ITC claims."],
+            publishedDate: "2026-02-01",
+          },
+          {
+            url: "https://www.capterra.com/p/188923/Zoho-Books/reviews/",
+            title: "Zoho Books Reviews — GST billing sync issues",
+            highlights: ["Shopkeepers report confusing GSTR-2B reconciliation errors on mobile."],
+            publishedDate: "2026-01-20",
+          },
+          {
+            url: "https://apps.apple.com/in/app/vyapar-billing/id123456?see-all=reviews",
+            title: "Vyapar App Store Reviews",
+            highlights: ["Users report crashes when exporting monthly GST JSON reports."],
+            publishedDate: "2026-01-18",
+          },
+          {
+            url: "https://www.zoho.com/in/books/gst-software/",
+            title: "Zoho Books — GST Accounting Software",
+            highlights: ["Automated GST billing and return filing for Indian SMEs."],
+            publishedDate: "2026-01-10",
+          },
+          {
+            url: "https://www.g2.com/products/empty-tool/reviews",
+            title: "Empty metadata-only G2 review stub",
+            text: "",
+          },
+        ],
+      }),
+      { status: 200 }
+    );
+
+  try {
+    const exec = await executeWebSearch(webSearch, ["GST billing software India"], {
+      complaintQueries: ["site:reddit.com GST India issue"],
+    });
+    const audit: SearchAuditEntry[] = [
+      {
+        source_id: webSearch.id,
+        source_name: webSearch.name,
+        evidence_category: webSearch.evidence_category,
+        queries_executed: exec.executed_queries,
+        raw_count: exec.candidates.length,
+        accepted_count: 0,
+        rejected_count: 0,
+        limitations: webSearch.technical_limitations,
+      },
+    ];
+    const pre = prevalidateCandidates(exec.candidates, [webSearch], audit);
+    const uxItems = pre.prevalidated.filter((c) => c.evidence_category === "user_experience");
+    const authItems = pre.prevalidated.filter((c) => c.evidence_category === "authoritative");
+
+    // 3 substantive feedback items routed to UX; empty G2 metadata-only UX rejected; Zoho product page stayed authoritative
+    assert.equal(uxItems.length, 3);
+    assert.equal(authItems.length, 1);
+    assert.equal(authItems[0].url, "https://www.zoho.com/in/books/gst-software");
+    assert.equal(pre.rejected.length, 1);
+
+    // Filter blocks any attempt to place review/forum URLs into Existing Solutions
+    const filteredSolutions = filterValidExistingSolutionItems([
+      {
+        name: "Zoho Books",
+        coverage: "direct",
+        summary: "GST accounting software for Indian SMEs.",
+        source_urls: ["https://www.zoho.com/in/books/gst-software/"],
+      },
+      {
+        name: "Capterra Feedback",
+        coverage: "direct",
+        summary: "User reviews.",
+        source_urls: ["https://www.capterra.com/p/188923/Zoho-Books/reviews/"],
+      },
+      {
+        name: "App Store Reviews",
+        coverage: "direct",
+        summary: "App Store review list.",
+        source_urls: ["https://apps.apple.com/in/app/vyapar-billing/id123456?see-all=reviews"],
+      },
+    ]);
+    assert.deepEqual(
+      filteredSolutions.map((s) => s.name),
+      ["Zoho Books"]
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origExa === undefined) delete process.env.EXA_API_KEY;
+    else process.env.EXA_API_KEY = origExa;
   }
 });

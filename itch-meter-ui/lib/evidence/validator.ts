@@ -119,6 +119,109 @@ export function stripInternalCandidateIndices(text: string): string {
 export const AUTHORITATIVE_ONLY_DISCLAIMER =
   "(Authoritative context only; no validated user-experience evidence is available to confirm user frustration or a market gap.)";
 
+export function isDisallowedExistingSolutionUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return true;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === "github.com" ||
+      host === "www.github.com" ||
+      host === "gist.github.com"
+    ) {
+      const segments = parsed.pathname.split("/").filter(Boolean);
+      if (
+        (segments.length === 1 &&
+          /^(?:issues|pulls?|discussions)$/i.test(segments[0])) ||
+        (segments.length >= 3 &&
+          /^(?:issues|pulls?|discussions)$/i.test(segments[2]))
+      ) {
+        return true;
+      }
+    }
+    if (isCommunityOrReviewUrl(rawUrl)) {
+      return true;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
+export function isBugOrIssueReportTitle(rawText: string): boolean {
+  const text = rawText.trim();
+  if (!text) return false;
+  return (
+    /^\[?(?:bug|fix|hotfix|issue|pr|regression)\b[\s:\]]/i.test(text) ||
+    /\b(?:issue|pull\s*request|pr)\s*#\d+\b/i.test(text) ||
+    /\s#\d{2,}\b/.test(text) ||
+    /\b(?:build|compile|runtime|server|deployment|hydration|cache|preview)\s+errors?\b(?:\s*$|\s*[:(-]|\s+(?:on|in|with|when|after|during|from)\b)/i.test(
+      text
+    ) ||
+    /\b(?:typeerror|referenceerror|syntaxerror|rangeerror)\s*:/i.test(text) ||
+    /\b(?:403|404|500|502|503|504)\s+(?:internal\s+server\s+error|bad\s+gateway|gateway\s+timeout|not\s+found|error)\b/i.test(
+      text
+    ) ||
+    /\breturns?\s+stale\b/i.test(text) ||
+    /\bx-vercel-cache\b/i.test(text) ||
+    /\bfails?\s+to\s+(?:build|deploy|compile|start|render|load|work|connect)\b/i.test(
+      text
+    ) ||
+    /\bthrows?\s+(?:an?\s+)?(?:error|exception)\b/i.test(text) ||
+    /^(?:why\s+does|how\s+to\s+fix|unable\s+to)\b/i.test(text)
+  );
+}
+
+export function filterValidExistingSolutionItems(
+  items: ExistingSolutionItem[],
+  acceptedByUrl?: Map<string, ValidatedEvidence>
+): ExistingSolutionItem[] {
+  const out: ExistingSolutionItem[] = [];
+  for (const item of items) {
+    const name = stripInternalCandidateIndices(item.name.trim());
+    const summary = stripInternalCandidateIndices(item.summary.trim());
+    if (!name || !summary || isBugOrIssueReportTitle(name)) continue;
+
+    const cleanUrls: string[] = [];
+    const seen = new Set<string>();
+    for (const rawUrl of item.source_urls) {
+      const trimmed = rawUrl.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      if (isDisallowedExistingSolutionUrl(trimmed)) continue;
+
+      if (acceptedByUrl && acceptedByUrl.size > 0) {
+        const canon = canonicalizeUrl(trimmed);
+        const acceptedItem =
+          acceptedByUrl.get(trimmed) ??
+          (canon ? acceptedByUrl.get(canon) : undefined);
+        if (!acceptedItem) continue;
+        if (
+          acceptedItem.source_id === "github_issues" ||
+          (acceptedItem.source_id === "web_search" &&
+            acceptedItem.evidence_category === "user_experience") ||
+          isBugOrIssueReportTitle(acceptedItem.title)
+        ) {
+          continue;
+        }
+      }
+
+      seen.add(trimmed);
+      cleanUrls.push(trimmed);
+    }
+
+    if (cleanUrls.length === 0) continue;
+    out.push({
+      ...item,
+      name,
+      summary,
+      source_urls: cleanUrls,
+    });
+  }
+  return out;
+}
+
 export function sanitizeGapExplanation(
   rawText: string,
   gapVerdict: GapVerdict,
@@ -1095,6 +1198,25 @@ export function selectBalancedEvalCandidates(
   return { selected, skipped };
 }
 
+function buildAcceptedItemLookup(
+  items: ValidatedEvidence[]
+): Map<string, ValidatedEvidence> {
+  const map = new Map<string, ValidatedEvidence>();
+  for (const item of items) {
+    if (item.url) {
+      map.set(item.url, item);
+      const canon = canonicalizeUrl(item.url);
+      if (canon) map.set(canon, item);
+    }
+    if (item.original_url) {
+      map.set(item.original_url, item);
+      const canonOrig = canonicalizeUrl(item.original_url);
+      if (canonOrig && !map.has(canonOrig)) map.set(canonOrig, item);
+    }
+  }
+  return map;
+}
+
 function buildAcceptedUrlLookup(items: ValidatedEvidence[]): Map<string, string> {
   const map = new Map<string, string>();
   for (const item of items) {
@@ -1140,7 +1262,8 @@ function filterGroundedUrls(
 
 function sanitizeExistingSolutionItems(
   rawItems: SemanticEvalResponse["existing_solution_items"],
-  acceptedLookup: Map<string, string>
+  acceptedLookup: Map<string, string>,
+  acceptedItemLookup?: Map<string, ValidatedEvidence>
 ): ExistingSolutionItem[] {
   if (!Array.isArray(rawItems) || acceptedLookup.size === 0) return [];
   const out: ExistingSolutionItem[] = [];
@@ -1162,7 +1285,7 @@ function sanitizeExistingSolutionItems(
     out.push({ name, coverage, summary, source_urls: sourceUrls });
   }
 
-  return out;
+  return filterValidExistingSolutionItems(out, acceptedItemLookup);
 }
 
 function sanitizeUnmetPainItems(
@@ -1192,32 +1315,61 @@ function sanitizeUnmetPainItems(
   return out;
 }
 
-function resolveExistingSolutionsSummary(
+export function resolveExistingSolutionsSummary(
   rawSummary: string | undefined,
   existingSolutionItems: ExistingSolutionItem[],
-  accepted: ValidatedEvidence[]
+  accepted: ValidatedEvidence[],
+  rejected: RejectedCandidateSummary[] = []
 ): string {
   if (accepted.length === 0) return "unknown";
 
-  const trimmed = rawSummary?.trim() ?? "";
+  if (existingSolutionItems.length > 0) {
+    const matrixNames = existingSolutionItems
+      .map((item) => stripInternalCandidateIndices(item.name))
+      .filter(Boolean);
+    if (matrixNames.length > 0) {
+      const trimmedRaw = stripInternalCandidateIndices(rawSummary?.trim() ?? "");
+      const trimmedLower = trimmedRaw.toLowerCase();
+      const isPlaceholder =
+        !trimmedRaw ||
+        /^(unknown|none|n\/a|na|null|insufficient evidence)$/i.test(trimmedRaw);
+      const coversAllMatrixItems =
+        !isPlaceholder &&
+        !isBugOrIssueReportTitle(trimmedRaw) &&
+        matrixNames.every((name) => trimmedLower.includes(name.toLowerCase()));
+
+      if (coversAllMatrixItems && existingSolutionItems.length === 1) {
+        return trimmedRaw;
+      }
+      return matrixNames.join(", ");
+    }
+  }
+
+  const trimmed = stripInternalCandidateIndices(rawSummary?.trim() ?? "");
   const isPlaceholder =
     !trimmed ||
     /^(unknown|none|n\/a|na|null|insufficient evidence)$/i.test(trimmed);
+  const normTrimmed = normalizeTitleFingerprint(trimmed);
+  const matchesRejectedOrIssue =
+    isBugOrIssueReportTitle(trimmed) ||
+    rejected.some((r) => {
+      if (isDisallowedExistingSolutionUrl(r.url) || r.source_id === "github_issues") {
+        const rejFp = normalizeTitleFingerprint(r.title);
+        return Boolean(rejFp && normTrimmed && normTrimmed.includes(rejFp));
+      }
+      return false;
+    });
 
-  if (!isPlaceholder) {
-    return stripInternalCandidateIndices(trimmed);
-  }
-
-  if (existingSolutionItems.length > 0) {
-    return stripInternalCandidateIndices(
-      existingSolutionItems.map((item) => item.name).join(", ")
-    );
+  if (!isPlaceholder && !matchesRejectedOrIssue) {
+    return trimmed;
   }
 
   const priorArt = accepted.filter(
     (c) =>
-      c.source_id === "github_repos" ||
-      (c.source_id === "web_search" && c.metadata?.web_role !== "community_review")
+      (c.source_id === "github_repos" ||
+        (c.source_id === "web_search" && c.metadata?.web_role !== "community_review")) &&
+      !isDisallowedExistingSolutionUrl(c.url) &&
+      !isBugOrIssueReportTitle(c.title)
   );
   if (priorArt.length > 0) {
     const names = Array.from(
@@ -1232,7 +1384,7 @@ function resolveExistingSolutionsSummary(
               .split(/\s+[—–|]\s+/)[0]
               .trim();
           })
-          .filter(Boolean)
+          .filter((name) => Boolean(name) && !isBugOrIssueReportTitle(name))
       )
     );
     if (names.length > 0) {
@@ -1241,6 +1393,120 @@ function resolveExistingSolutionsSummary(
   }
 
   return "unknown";
+}
+
+const UX_PLATFORM_MENTION_PATTERNS: Array<{ pattern: RegExp; key: string }> = [
+  { pattern: /\bhacker\s+news\b/i, key: "hacker news" },
+  { pattern: /\bstack\s+overflow\b/i, key: "stack overflow" },
+  { pattern: /\bgithub\s+issues?\b/i, key: "github issues" },
+  { pattern: /\breddit\b/i, key: "reddit" },
+  { pattern: /\btrustpilot\b/i, key: "trustpilot" },
+  { pattern: /\bcfpb\b/i, key: "cfpb" },
+];
+
+/**
+ * Ensures `gap_explanation` never references rejected candidates or unaccepted UX platforms.
+ * If Groq leaks a rejected title/URL (or an unaccepted UX platform when accepted UX = 0),
+ * replaces or trims leaked statements to stay strictly grounded in `accepted`.
+ */
+export function groundGapExplanation(
+  rawText: string,
+  gapVerdict: GapVerdict,
+  accepted: ValidatedEvidence[],
+  rejected: RejectedCandidateSummary[]
+): string {
+  const acceptedUxCount = accepted.filter(
+    (e) => e.evidence_category === "user_experience"
+  ).length;
+  const sanitized = sanitizeGapExplanation(rawText, gapVerdict, acceptedUxCount);
+  if (accepted.length === 0) return sanitized;
+
+  const hasAuthDisclaimer = sanitized.includes(AUTHORITATIVE_ONLY_DISCLAIMER);
+  const body = hasAuthDisclaimer
+    ? sanitized.replace(AUTHORITATIVE_ONLY_DISCLAIMER, "").trim()
+    : sanitized;
+
+  const acceptedTitles = new Set(
+    accepted.map((a) => normalizeTitleFingerprint(a.title)).filter(Boolean)
+  );
+  const acceptedUrls = new Set(
+    accepted.flatMap((a) => [a.url, a.original_url ?? ""].filter(Boolean))
+  );
+
+  const uniqueRejected = rejected.filter((r) => {
+    const tfp = normalizeTitleFingerprint(r.title);
+    return !acceptedUrls.has(r.url) && (!tfp || !acceptedTitles.has(tfp));
+  });
+
+  const bodyNorm = normalizeTitleFingerprint(body);
+  const leakedRejectedFragments: string[] = [];
+  for (const r of uniqueRejected) {
+    if (r.url && body.includes(r.url)) {
+      leakedRejectedFragments.push(r.url);
+      continue;
+    }
+    const tfp = normalizeTitleFingerprint(r.title);
+    if (tfp && tfp.length >= 18 && bodyNorm.includes(tfp)) {
+      leakedRejectedFragments.push(tfp);
+    }
+  }
+
+  let hasUnacceptedUxPlatformLeak = false;
+  if (acceptedUxCount === 0) {
+    const acceptedSourceCorpus = accepted
+      .map((a) => `${a.source_name} ${a.url}`.toLowerCase())
+      .join(" ");
+    for (const { pattern, key } of UX_PLATFORM_MENTION_PATTERNS) {
+      if (pattern.test(body) && !acceptedSourceCorpus.includes(key)) {
+        hasUnacceptedUxPlatformLeak = true;
+        break;
+      }
+    }
+  }
+
+  if (leakedRejectedFragments.length === 0 && !hasUnacceptedUxPlatformLeak) {
+    return sanitized;
+  }
+
+  const acceptedSources = Array.from(new Set(accepted.map((a) => a.source_name)))
+    .slice(0, 4)
+    .join(", ");
+  const acceptedTitlesPreview = accepted
+    .slice(0, 2)
+    .map((a) => `"${a.title}"`)
+    .join("; ");
+
+  const groundedFallback =
+    acceptedUxCount === 0
+      ? `Validated authoritative context was retrieved from ${acceptedSources} (${acceptedTitlesPreview}), with zero user-experience sources passing validation.`
+      : `Validated evidence from ${acceptedSources} (${acceptedTitlesPreview}) was accepted across ${accepted.length} source(s).`;
+
+  const sentences = body
+    .split(/(?<=[.!?])\s+/)
+    .filter((sentence) => {
+      const sNorm = normalizeTitleFingerprint(sentence);
+      if (
+        leakedRejectedFragments.some(
+          (frag) => sentence.includes(frag) || (sNorm && sNorm.includes(frag))
+        )
+      ) {
+        return false;
+      }
+      if (
+        acceptedUxCount === 0 &&
+        UX_PLATFORM_MENTION_PATTERNS.some(({ pattern }) => pattern.test(sentence))
+      ) {
+        return false;
+      }
+      return true;
+    })
+    .join(" ")
+    .trim();
+
+  const nextBody = sentences || groundedFallback;
+  return hasAuthDisclaimer
+    ? `${nextBody} ${AUTHORITATIVE_ONLY_DISCLAIMER}`
+    : nextBody;
 }
 
 export function hasSufficientUxGapSignal(
@@ -1333,8 +1599,8 @@ STRICT VALIDATION RULES:
    - If ZERO user_experience candidates are accepted (authoritative-only or empty), you MUST set "gap_verdict": "insufficient_evidence". Authoritative evidence alone NEVER confirms a market gap or validated UX demand.
    - Set "gap_found" ONLY when accepted user_experience evidence directly indicates recurring friction or unmet user needs (at least 2 validated UX sources OR at least 1 grounded unmet_pain_items entry). A single standalone compatibility question without concrete unmet pain is "insufficient_evidence".
    - Set "well_served" ONLY when accepted user_experience evidence clearly shows existing tools/processes adequately solve the problem.
-7. Never invent competitors, statistics, or user segments not present in the accepted excerpts. However, whenever ANY accepted GitHub repository, Chrome Web Store/SaaS/product page, or blog tool describes existing prior art for the problem, you MUST list those concrete tools/repos in both "existing_solutions" and "existing_solution_items" (never output "unknown" when prior art was accepted).
-8. In "gap_explanation" and "existing_solutions", NEVER mention internal candidate indices (e.g., "#3", "#8", "[3]", "indices 7,8"). Refer to sources by their publication/platform name or title. NEVER label authoritative blog posts or product pages as "user-experience" evidence, and ensure "gap_explanation" matches "gap_verdict" (if "gap_verdict" is "insufficient_evidence", clearly explain what remains unverified).
+7. Never invent competitors, statistics, or user segments not present in the accepted excerpts. However, whenever ANY accepted GitHub repository, Chrome Web Store/SaaS/product page, or blog tool describes existing prior art for the problem, you MUST list ALL those concrete tools/repos in both "existing_solutions" and "existing_solution_items" (keep both lists consistent; never output "unknown" when prior art was accepted). NEVER include GitHub /issues/, /pull/, or /discussions/ URLs, or bug/error-report titles (e.g., build errors, stale cache bugs, runtime errors) in "existing_solutions" or "existing_solution_items" — issues and bug reports belong ONLY in "user_experience" or rejected items.
+8. In "gap_explanation" and "existing_solutions", NEVER mention internal candidate indices (e.g., "#3", "#8", "[3]", "indices 7,8"), and NEVER cite or describe any candidate you rejected (domain_match=false or problem_relevant=false). Refer to accepted sources by their publication/platform name or title. NEVER label authoritative blog posts or product pages as "user-experience" evidence; if ZERO user_experience candidates are accepted, do NOT reference rejected forum/HN/GitHub/Reddit posts in "gap_explanation", and ensure "gap_explanation" matches "gap_verdict".
 
 CANDIDATES:
 ${candidateBlock}
@@ -1450,11 +1716,13 @@ Respond with ONLY a JSON object:
   const acceptedUxCount = acceptedUx.length;
 
   const acceptedLookup = buildAcceptedUrlLookup(accepted);
+  const acceptedItemLookup = buildAcceptedItemLookup(accepted);
   const acceptedUxLookup = buildAcceptedUrlLookup(acceptedUx);
 
   const existingSolutionItems = sanitizeExistingSolutionItems(
     parsed.existing_solution_items,
-    acceptedLookup
+    acceptedLookup,
+    acceptedItemLookup
   );
   const unmetPainItems = sanitizeUnmetPainItems(
     parsed.unmet_pain_items,
@@ -1478,16 +1746,19 @@ Respond with ONLY a JSON object:
     ? "insufficient_evidence"
     : rawGapVerdict;
 
-  const rawExplanation = sanitizeGapExplanation(
+  const rawExplanation = groundGapExplanation(
     parsed.gap_explanation?.trim() || "insufficient evidence",
     gapVerdict,
-    acceptedUxCount
+    accepted,
+    rejected
   );
   const gapExplanation =
     accepted.length === 0
       ? "Candidate sources were retrieved, but none passed domain and problem-relevance validation."
       : acceptedUxCount === 0
-        ? `${rawExplanation} ${AUTHORITATIVE_ONLY_DISCLAIMER}`
+        ? rawExplanation.includes(AUTHORITATIVE_ONLY_DISCLAIMER)
+          ? rawExplanation
+          : `${rawExplanation} ${AUTHORITATIVE_ONLY_DISCLAIMER}`
         : downgradedThinUx
           ? `${rawExplanation} (Single accepted UX item lacks grounded unmet-pain themes; at least 2 validated UX sources or 1 grounded unmet-pain entry are required to confirm a market gap.)`
           : rawExplanation;
@@ -1501,7 +1772,8 @@ Respond with ONLY a JSON object:
     existingSolutions: resolveExistingSolutionsSummary(
       parsed.existing_solutions,
       existingSolutionItems,
-      accepted
+      accepted,
+      rejected
     ),
     affectedUsers:
       accepted.length === 0

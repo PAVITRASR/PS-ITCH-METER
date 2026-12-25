@@ -26,8 +26,13 @@ import type {
 } from "./types";
 import {
   canonicalizeUrl,
+  filterValidExistingSolutionItems,
+  groundGapExplanation,
   hasSufficientUxGapSignal,
+  isBugOrIssueReportTitle,
+  isDisallowedExistingSolutionUrl,
   prevalidateCandidates,
+  resolveExistingSolutionsSummary,
   sanitizeGapExplanation,
   stripInternalCandidateIndices,
   validateAndSynthesizeEvidence,
@@ -124,8 +129,10 @@ function extractPass2SolutionNames(
 
   const priorArtItems = validated.accepted.filter(
     (c) =>
-      c.source_id === "github_repos" ||
-      (c.source_id === "web_search" && c.metadata?.web_role !== "community_review")
+      (c.source_id === "github_repos" ||
+        (c.source_id === "web_search" && c.metadata?.web_role !== "community_review")) &&
+      !isDisallowedExistingSolutionUrl(c.url) &&
+      !isBugOrIssueReportTitle(c.title)
   );
   const priorArtUrlKeys = new Set<string>();
   for (const item of priorArtItems) {
@@ -135,7 +142,9 @@ function extractPass2SolutionNames(
   }
 
   for (const sol of validated.existingSolutionItems ?? []) {
+    if (isBugOrIssueReportTitle(sol.name)) continue;
     const matchesPriorArt = sol.source_urls.some((u) => {
+      if (isDisallowedExistingSolutionUrl(u)) return false;
       const canon = canonicalizeUrl(u);
       return (
         priorArtUrlKeys.has(u.toLowerCase()) ||
@@ -641,14 +650,47 @@ export async function analyzeProblemStatement(
       ? "insufficient_evidence"
       : validated.gapVerdict;
 
-  let effectiveGapExplanation = sanitizeGapExplanation(
-    downgradedThinUx &&
-      !validated.gapExplanation.includes("at least 2 validated UX sources")
-      ? `${validated.gapExplanation} (Single accepted UX item lacks grounded unmet-pain themes; at least 2 validated UX sources or 1 grounded unmet-pain entry are required to confirm a market gap.)`
-      : validated.gapExplanation,
-    effectiveGapVerdict,
-    userExperience.length
+  const acceptedByUrl = new Map<string, ValidatedEvidence>();
+  for (const item of validated.accepted) {
+    acceptedByUrl.set(item.url, item);
+    const canon = canonicalizeUrl(item.url);
+    if (canon) acceptedByUrl.set(canon, item);
+    if (item.original_url) {
+      acceptedByUrl.set(item.original_url, item);
+      const canonOrig = canonicalizeUrl(item.original_url);
+      if (canonOrig && !acceptedByUrl.has(canonOrig)) {
+        acceptedByUrl.set(canonOrig, item);
+      }
+    }
+  }
+
+  const finalExistingSolutionItems = filterValidExistingSolutionItems(
+    validated.existingSolutionItems ?? [],
+    acceptedByUrl
   );
+  const finalExistingSolutions = resolveExistingSolutionsSummary(
+    validated.existingSolutions,
+    finalExistingSolutionItems,
+    validated.accepted,
+    validated.rejected
+  );
+
+  let effectiveGapExplanation =
+    validated.accepted.length > 0
+      ? groundGapExplanation(
+          downgradedThinUx &&
+            !validated.gapExplanation.includes("at least 2 validated UX sources")
+            ? `${validated.gapExplanation} (Single accepted UX item lacks grounded unmet-pain themes; at least 2 validated UX sources or 1 grounded unmet-pain entry are required to confirm a market gap.)`
+            : validated.gapExplanation,
+          effectiveGapVerdict,
+          validated.accepted,
+          validated.rejected
+        )
+      : sanitizeGapExplanation(
+          validated.gapExplanation,
+          effectiveGapVerdict,
+          userExperience.length
+        );
 
   if (userExperience.length > 0) {
     status = "verified";
@@ -696,9 +738,9 @@ export async function analyzeProblemStatement(
     gap_exists:
       userExperience.length > 0 && effectiveGapVerdict === "gap_found",
     gap_explanation: effectiveGapExplanation,
-    existing_solutions: validated.existingSolutions,
+    existing_solutions: finalExistingSolutions,
     affected_users: validated.affectedUsers,
-    existing_solution_items: validated.existingSolutionItems ?? [],
+    existing_solution_items: finalExistingSolutionItems,
     unmet_pain_items: validated.unmetPainItems ?? [],
     authoritative_evidence: authoritative,
     user_experience_evidence: userExperience,
