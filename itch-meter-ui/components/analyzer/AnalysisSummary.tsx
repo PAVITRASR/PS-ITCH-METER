@@ -131,24 +131,6 @@ export default function AnalysisSummary({
                 >
                   {result.classification.domain_label || result.classification.domain}
                 </span>
-                <span
-                  className="px-2.5 py-0.5 rounded-md border border-black/10"
-                  style={{
-                    background: "var(--paper)",
-                    color: "var(--ink-soft)",
-                  }}
-                >
-                  Geo: {result.classification.geographic_context}
-                </span>
-                <span
-                  className="px-2.5 py-0.5 rounded-md border border-black/10"
-                  style={{
-                    background: "var(--paper)",
-                    color: "var(--ink-soft)",
-                  }}
-                >
-                  Conf: {result.classification.confidence}
-                </span>
               </div>
             </div>
 
@@ -271,7 +253,7 @@ export default function AnalysisSummary({
 
       {/* Side-by-side Existing Solutions vs Unmet Pain Gap Matrix */}
       {(solutionItems.length > 0 || painItems.length > 0) && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-5 items-start">
           <div
             className="p-6 rounded-xl border border-black/10 space-y-4 transition-all duration-200 hover:border-black/20 hover:shadow-sm"
             style={{

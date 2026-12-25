@@ -5,16 +5,28 @@ import DomainFavicon from "@/components/DomainFavicon";
 import { formatDisplayHost, safeHttpUrl } from "@/lib/urlUtils";
 import type { AnalysisResult, ValidatedEvidence } from "@/lib/evidence/types";
 
+function formatExcerptProse(raw: string): string {
+  return raw
+    .replace(/^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*$/gm, " ")
+    .replace(/^\s*[-=*_]{3,}\s*$/gm, " ")
+    .replace(/^\s*#{1,6}\s+/gm, "")
+    .replace(/\s+#{1,6}\s+/g, " ")
+    .replace(/\|+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 function EvidenceItemCard({ item }: { item: ValidatedEvidence }) {
   const [expanded, setExpanded] = useState(false);
   const href = safeHttpUrl(item.url);
   const displayHost = formatDisplayHost(href);
   const detailsId = `evidence-details-${item.id}`;
+  const cleanExcerpt = formatExcerptProse(item.excerpt);
 
   return (
     <li className="pl-4 border-l-2 space-y-2" style={{ borderColor: "var(--line)" }}>
       <div
-        className="flex flex-wrap items-center gap-2 text-[13px] font-mono tabular-nums"
+        className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[13px] font-mono tabular-nums"
         style={{ color: "var(--ink-soft)" }}
       >
         <span
@@ -24,18 +36,8 @@ function EvidenceItemCard({ item }: { item: ValidatedEvidence }) {
           {item.source_name}
         </span>
         <span>{item.source_type.replace(/_/g, " ")}</span>
-        {item.published_at && (
-          <>
-            <span>·</span>
-            <span>{item.published_at.slice(0, 10)}</span>
-          </>
-        )}
-        {item.freshness_note && (
-          <>
-            <span>·</span>
-            <span>{item.freshness_note}</span>
-          </>
-        )}
+        {item.published_at && <span>{item.published_at.slice(0, 10)}</span>}
+        {item.freshness_note && <span>{item.freshness_note}</span>}
       </div>
 
       <div className="space-y-1.5">
@@ -81,7 +83,7 @@ function EvidenceItemCard({ item }: { item: ValidatedEvidence }) {
         }`}
         style={{ color: "var(--ink-soft)" }}
       >
-        {item.excerpt}
+        {cleanExcerpt}
       </p>
 
       {expanded && (

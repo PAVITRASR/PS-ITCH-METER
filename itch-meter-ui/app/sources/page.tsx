@@ -487,7 +487,7 @@ export default function EvidenceExplorerPage() {
                   </p>
                 </div>
 
-                <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 text-[13px]">
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start text-[13px]">
                   <div
                     className="p-6 rounded-xl border border-black/10 space-y-2.5 leading-relaxed transition-all duration-200 hover:border-black/20 hover:shadow-sm"
                     style={{
