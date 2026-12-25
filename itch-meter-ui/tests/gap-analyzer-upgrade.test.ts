@@ -2624,3 +2624,164 @@ test("23. Feedback/forum URLs (Reddit, Capterra, Trustpilot, G2, App Store revie
     else process.env.EXA_API_KEY = origExa;
   }
 });
+
+test("24. sec_edgar is excluded for Geo: India and retained for Geo: US", () => {
+  const indiaFin = makeClassification({
+    domain: "finance",
+    domain_label: "Finance",
+    subdomain: "small_business_tax",
+    geographic_context: "India",
+    search_queries: {
+      authoritative: ["GST compliance"],
+      user_experience: ["GST invoice filing"],
+    },
+  });
+  const selIndia = selectSourcesWithCoverage(indiaFin);
+  assert.equal(
+    selIndia.sources.some((s) => s.id === "sec_edgar"),
+    false,
+    "sec_edgar must not be selected for Geo: India"
+  );
+  assert.equal(
+    selIndia.coverage.excluded_geo_sources.some((e) => e.source_id === "sec_edgar"),
+    true
+  );
+
+  const usFin = makeClassification({
+    domain: "finance",
+    domain_label: "Finance",
+    subdomain: "banking",
+    geographic_context: "US",
+    search_queries: {
+      authoritative: ["bank overdraft rules"],
+      user_experience: ["checking account freeze"],
+    },
+  });
+  const selUs = selectSourcesWithCoverage(usFin);
+  assert.equal(
+    selUs.sources.some((s) => s.id === "sec_edgar"),
+    true,
+    "sec_edgar must remain eligible for Geo: US"
+  );
+});
+
+test("25. Single UX source with grounded theme stays insufficient_evidence and unaccepted platform mentions (e.g. Mouthshut) are stripped", async () => {
+  const webSearch = getSourceById("web_search")!;
+  const cls = makeClassification({
+    domain: "finance",
+    domain_label: "Finance",
+    subdomain: "small_business_tax",
+    geographic_context: "India",
+  });
+
+  const capterraCandidate = {
+    source_id: webSearch.id,
+    source_name: webSearch.name,
+    source_type: "qa_forum" as const,
+    evidence_category: "user_experience" as const,
+    credibility: "medium" as const,
+    url: "https://www.capterra.com/p/188923/Zoho-Books/reviews/",
+    original_url: "https://www.capterra.com/p/188923/Zoho-Books/reviews/",
+    title: "Zoho Books Reviews — GST sync complaints",
+    excerpt: "Small retailers struggle with GST portal reconciliation timeouts during monthly GSTR-2B matching.",
+    excerpt_kind: "source_body" as const,
+    published_at: "2026-01-20T00:00:00Z",
+    metadata: { web_role: "community_review" },
+  };
+
+  const audit: SearchAuditEntry[] = [
+    {
+      source_id: webSearch.id,
+      source_name: webSearch.name,
+      evidence_category: webSearch.evidence_category,
+      queries_executed: ["site:capterra.com GST India review"],
+      raw_count: 1,
+      accepted_count: 0,
+      rejected_count: 0,
+      limitations: webSearch.technical_limitations,
+    },
+  ];
+
+  const pre = prevalidateCandidates([capterraCandidate], [webSearch], audit);
+  const origFetch = globalThis.fetch;
+  const origKey = process.env.GROQ_API_KEY;
+  process.env.GROQ_API_KEY = "test-groq-key";
+
+  globalThis.fetch = async () =>
+    new Response(
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                evaluations: [
+                  {
+                    index: 0,
+                    domain_match: true,
+                    problem_relevant: true,
+                    relationship: "Capterra user reviews report GST reconciliation timeouts.",
+                    reject_reason: null,
+                  },
+                ],
+                // Deliberately claim gap_found with 1 UX source + 1 unmet pain theme AND mention unaccepted Mouthshut
+                gap_verdict: "gap_found",
+                gap_explanation:
+                  "Capterra reviews report GST reconciliation friction. Users on Mouthshut also reported similar issues.",
+                existing_solutions: "Zoho Books",
+                affected_users: "Small Indian retailers",
+                existing_solution_items: [],
+                unmet_pain_items: [
+                  {
+                    theme: "GSTR-2B reconciliation timeouts",
+                    summary: "Retailers face timeouts during monthly invoice matching.",
+                    severity: "high",
+                    source_urls: ["https://www.capterra.com/p/188923/Zoho-Books/reviews/"],
+                  },
+                ],
+              }),
+            },
+          },
+        ],
+      }),
+      { status: 200 }
+    );
+
+  try {
+    const validated = await validateAndSynthesizeEvidence(
+      "Small retailers in India struggle with monthly GST filing and reconciliation.",
+      cls,
+      pre.prevalidated,
+      pre.auditEntries,
+      pre.rejected
+    );
+
+    assert.equal(validated.accepted.length, 1);
+    assert.equal(validated.unmetPainItems.length, 1);
+    assert.equal(validated.gapVerdict, "insufficient_evidence");
+    assert.doesNotMatch(validated.gapExplanation, /Mouthshut/i);
+    assert.match(validated.gapExplanation, /Capterra/i);
+    assert.match(validated.gapExplanation, /at least 2 independent validated UX sources/i);
+
+    const analysis = await analyzeProblemStatement(
+      "Small retailers in India struggle with monthly GST filing and reconciliation.",
+      {
+        classify: async () => cls,
+        selectSources: () => selectSourcesWithCoverage(cls),
+        retrieveCandidates: async () => ({
+          candidates: [capterraCandidate],
+          auditEntries: audit,
+        }),
+        validateAndSynthesize: async () => validated,
+      }
+    );
+
+    assert.equal(analysis.gap_verdict, "insufficient_evidence");
+    assert.equal(analysis.gap_exists, false);
+    assert.doesNotMatch(analysis.gap_explanation, /Mouthshut/i);
+    assert.match(analysis.itch_score_note, /Single-source UX signal/i);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origKey === undefined) delete process.env.GROQ_API_KEY;
+    else process.env.GROQ_API_KEY = origKey;
+  }
+});

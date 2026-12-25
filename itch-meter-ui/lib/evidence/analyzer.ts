@@ -679,8 +679,8 @@ export async function analyzeProblemStatement(
     validated.accepted.length > 0
       ? groundGapExplanation(
           downgradedThinUx &&
-            !validated.gapExplanation.includes("at least 2 validated UX sources")
-            ? `${validated.gapExplanation} (Single accepted UX item lacks grounded unmet-pain themes; at least 2 validated UX sources or 1 grounded unmet-pain entry are required to confirm a market gap.)`
+            !validated.gapExplanation.includes("at least 2 independent validated UX sources")
+            ? `${validated.gapExplanation} (Single accepted UX item is insufficient to confirm a market gap; at least 2 independent validated UX sources are required.)`
             : validated.gapExplanation,
           effectiveGapVerdict,
           validated.accepted,
@@ -694,10 +694,8 @@ export async function analyzeProblemStatement(
 
   if (userExperience.length > 0) {
     status = "verified";
-    if (userExperience.length === 1 && unmetPainCount === 0) {
-      effectiveScoreNote = `${note} Single-source UX signal with zero grounded unmet-pain themes; insufficient on its own to confirm a market gap.`;
-    } else if (userExperience.length === 1) {
-      effectiveScoreNote = `${note} Thin single-source UX sample; additional independent UX sources will strengthen confidence.`;
+    if (userExperience.length === 1) {
+      effectiveScoreNote = `${note} Single-source UX signal; at least 2 independent validated UX sources are required to confirm a market gap.`;
     }
   } else if (authoritative.length > 0) {
     status = "partial_evidence";

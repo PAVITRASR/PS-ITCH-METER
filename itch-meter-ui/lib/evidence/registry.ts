@@ -12,9 +12,10 @@ export const SOURCE_REGISTRY: SourceDefinition[] = [
     name: "SEC EDGAR Full-Text Filings",
     supported_domains: ["finance"],
     supported_subdomains: ["stock_market", "banking", "payments", "lending", "insurance"],
+    requires_explicit_geo_match: true,
     source_type: "regulatory_filing",
     evidence_category: "authoritative",
-    geographic_coverage: ["US", "global"],
+    geographic_coverage: ["US"],
     credibility: "high",
     evidence_purposes: [
       "company_disclosures",

@@ -1395,19 +1395,83 @@ export function resolveExistingSolutionsSummary(
   return "unknown";
 }
 
-const UX_PLATFORM_MENTION_PATTERNS: Array<{ pattern: RegExp; key: string }> = [
-  { pattern: /\bhacker\s+news\b/i, key: "hacker news" },
-  { pattern: /\bstack\s+overflow\b/i, key: "stack overflow" },
-  { pattern: /\bgithub\s+issues?\b/i, key: "github issues" },
-  { pattern: /\breddit\b/i, key: "reddit" },
-  { pattern: /\btrustpilot\b/i, key: "trustpilot" },
-  { pattern: /\bcfpb\b/i, key: "cfpb" },
+const UX_PLATFORM_MENTION_PATTERNS: Array<{
+  pattern: RegExp;
+  acceptedHosts: string[];
+  acceptedSourcePattern?: RegExp;
+}> = [
+  {
+    pattern: /\bhacker\s+news\b/i,
+    acceptedHosts: ["news.ycombinator.com"],
+    acceptedSourcePattern: /\bhacker\s+news\b/i,
+  },
+  {
+    pattern: /\bstack\s+overflow\b/i,
+    acceptedHosts: ["stackoverflow.com"],
+    acceptedSourcePattern: /\bstack\s+overflow\b/i,
+  },
+  {
+    pattern: /\bgithub\s+issues?\b/i,
+    acceptedHosts: ["github.com"],
+    acceptedSourcePattern: /\bgithub\s+issues?\b/i,
+  },
+  { pattern: /\breddit\b/i, acceptedHosts: ["reddit.com"] },
+  { pattern: /\btrustpilot\b/i, acceptedHosts: ["trustpilot.com"] },
+  { pattern: /\bcapterra\b/i, acceptedHosts: ["capterra.com"] },
+  { pattern: /\bmouthshut\b/i, acceptedHosts: ["mouthshut.com"] },
+  { pattern: /\bg2(?:\s+reviews?)?\b/i, acceptedHosts: ["g2.com"] },
+  { pattern: /\bquora\b/i, acceptedHosts: ["quora.com"] },
+  { pattern: /\btrustradius\b/i, acceptedHosts: ["trustradius.com"] },
+  { pattern: /\bsoftware\s+advice\b/i, acceptedHosts: ["softwareadvice.com"] },
+  {
+    pattern: /\bcfpb\b/i,
+    acceptedHosts: ["consumerfinance.gov"],
+    acceptedSourcePattern: /\bcfpb\b/i,
+  },
+  {
+    pattern: /\b(?:apple\s+)?app\s+store\b/i,
+    acceptedHosts: ["apps.apple.com"],
+  },
+  {
+    pattern: /\bgoogle\s+play\b/i,
+    acceptedHosts: ["play.google.com"],
+  },
 ];
 
+function isPlatformAccepted(
+  platform: (typeof UX_PLATFORM_MENTION_PATTERNS)[number],
+  accepted: ValidatedEvidence[]
+): boolean {
+  return accepted.some((item) => {
+    if (
+      platform.acceptedSourcePattern &&
+      platform.acceptedSourcePattern.test(item.source_name)
+    ) {
+      return true;
+    }
+    for (const rawUrl of [item.url, item.original_url ?? ""]) {
+      if (!rawUrl) continue;
+      try {
+        const host = new URL(rawUrl).hostname.toLowerCase();
+        if (
+          platform.acceptedHosts.some(
+            (h) => host === h || host.endsWith(`.${h}`)
+          )
+        ) {
+          return true;
+        }
+      } catch {
+        // Ignore unparseable URL
+      }
+    }
+    return false;
+  });
+}
+
 /**
- * Ensures `gap_explanation` never references rejected candidates or unaccepted UX platforms.
- * If Groq leaks a rejected title/URL (or an unaccepted UX platform when accepted UX = 0),
- * replaces or trims leaked statements to stay strictly grounded in `accepted`.
+ * Ensures `gap_explanation` never references rejected candidates or unaccepted feedback
+ * platforms (whether 0 UX passed or only 1 UX source such as capterra.com passed).
+ * Replaces or strips ungrounded sentences to stay strictly grounded in `accepted`.
  */
 export function groundGapExplanation(
   rawText: string,
@@ -1451,20 +1515,14 @@ export function groundGapExplanation(
     }
   }
 
-  let hasUnacceptedUxPlatformLeak = false;
-  if (acceptedUxCount === 0) {
-    const acceptedSourceCorpus = accepted
-      .map((a) => `${a.source_name} ${a.url}`.toLowerCase())
-      .join(" ");
-    for (const { pattern, key } of UX_PLATFORM_MENTION_PATTERNS) {
-      if (pattern.test(body) && !acceptedSourceCorpus.includes(key)) {
-        hasUnacceptedUxPlatformLeak = true;
-        break;
-      }
-    }
-  }
+  const unacceptedPlatformPatterns = UX_PLATFORM_MENTION_PATTERNS.filter(
+    (plat) => plat.pattern.test(body) && !isPlatformAccepted(plat, accepted)
+  ).map((plat) => plat.pattern);
 
-  if (leakedRejectedFragments.length === 0 && !hasUnacceptedUxPlatformLeak) {
+  if (
+    leakedRejectedFragments.length === 0 &&
+    unacceptedPlatformPatterns.length === 0
+  ) {
     return sanitized;
   }
 
@@ -1492,10 +1550,7 @@ export function groundGapExplanation(
       ) {
         return false;
       }
-      if (
-        acceptedUxCount === 0 &&
-        UX_PLATFORM_MENTION_PATTERNS.some(({ pattern }) => pattern.test(sentence))
-      ) {
+      if (unacceptedPlatformPatterns.some((pattern) => pattern.test(sentence))) {
         return false;
       }
       return true;
@@ -1511,9 +1566,10 @@ export function groundGapExplanation(
 
 export function hasSufficientUxGapSignal(
   uxCount: number,
-  unmetPainCount: number
+  _unmetPainCount = 0
 ): boolean {
-  return uxCount >= 2 || (uxCount >= 1 && unmetPainCount >= 1);
+  void _unmetPainCount;
+  return uxCount >= 2;
 }
 
 /**
@@ -1597,7 +1653,7 @@ STRICT VALIDATION RULES:
    - Do NOT treat anonymous forum posts as verified regulatory/factual authority.
 6. Set "gap_verdict":
    - If ZERO user_experience candidates are accepted (authoritative-only or empty), you MUST set "gap_verdict": "insufficient_evidence". Authoritative evidence alone NEVER confirms a market gap or validated UX demand.
-   - Set "gap_found" ONLY when accepted user_experience evidence directly indicates recurring friction or unmet user needs (at least 2 validated UX sources OR at least 1 grounded unmet_pain_items entry). A single standalone compatibility question without concrete unmet pain is "insufficient_evidence".
+   - Set "gap_found" ONLY when at least 2 independent validated user_experience sources directly indicate recurring friction or unmet user needs. A single UX source is insufficient to confirm a market gap and must remain "insufficient_evidence".
    - Set "well_served" ONLY when accepted user_experience evidence clearly shows existing tools/processes adequately solve the problem.
 7. Never invent competitors, statistics, or user segments not present in the accepted excerpts. However, whenever ANY accepted GitHub repository, Chrome Web Store/SaaS/product page, or blog tool describes existing prior art for the problem, you MUST list ALL those concrete tools/repos in both "existing_solutions" and "existing_solution_items" (keep both lists consistent; never output "unknown" when prior art was accepted). NEVER include GitHub /issues/, /pull/, or /discussions/ URLs, or bug/error-report titles (e.g., build errors, stale cache bugs, runtime errors) in "existing_solutions" or "existing_solution_items" — issues and bug reports belong ONLY in "user_experience" or rejected items.
 8. In "gap_explanation" and "existing_solutions", NEVER mention internal candidate indices (e.g., "#3", "#8", "[3]", "indices 7,8"), and NEVER cite or describe any candidate you rejected (domain_match=false or problem_relevant=false). Refer to accepted sources by their publication/platform name or title. NEVER label authoritative blog posts or product pages as "user-experience" evidence; if ZERO user_experience candidates are accepted, do NOT reference rejected forum/HN/GitHub/Reddit posts in "gap_explanation", and ensure "gap_explanation" matches "gap_verdict".
@@ -1760,7 +1816,7 @@ Respond with ONLY a JSON object:
           ? rawExplanation
           : `${rawExplanation} ${AUTHORITATIVE_ONLY_DISCLAIMER}`
         : downgradedThinUx
-          ? `${rawExplanation} (Single accepted UX item lacks grounded unmet-pain themes; at least 2 validated UX sources or 1 grounded unmet-pain entry are required to confirm a market gap.)`
+          ? `${rawExplanation} (Single accepted UX item is insufficient to confirm a market gap; at least 2 independent validated UX sources are required.)`
           : rawExplanation;
 
   return {
